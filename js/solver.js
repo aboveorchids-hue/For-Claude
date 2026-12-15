@@ -31,15 +31,16 @@ export const DEFAULT_PARAMS = {
   // 點開寶箱給的步數（使用者回報）
   chest1: 2, chest2: 10, chest3: 50, chest4: 250,
   chestMerge: 0.7,     // 寶箱留著湊 3 個合成高一級的把握（0 = 只算點開給的步數）
-  // 價值權重
-  wMerge: 10,          // 合成出 Lv1 的價值
-  wGrowth: 2,          // 每高一級價值乘以這個倍數
-  wStep: 15,           // 1 步的價值
+  // 分數就是「多賺幾步」（使用者選了只看步數）。下面只有兩個很小的平手參考：
+  wStep: 1,            // 1 步 = 1 分
+  wMerge: 0.07,        // 合成本身（步數一樣時，先合成比較好）
+  wGrowth: 1,          // 不管等級
+  wPair: 0.08,         // 盤面潛力：相鄰同種道具（之後比較容易合成多個）
   chestHold: 0.9,      // 寶箱一做出來就先算它 9 成的價值（點開才拿到剩下的）
-  wHeal: 40,           // 補 1 滴血的價值（缺越多越高）
-  wGuard: 60,          // 雪靈狐放上守衛處的價值
-  wHeartKeep: 18,      // 缺血時消耗治療蛋的懲罰（每顆）
-  wPair: 1.2,          // 盤面潛力：相鄰同種道具
+  // 補血、雪靈狐放守衛處要花 1 步、不給步數：不算進建議，另外提醒（見 careActions）
+  wHeal: 0,            // 補 1 滴血的價值（缺越多越高）；0 = 不建議
+  wGuard: 0,           // 雪靈狐放上守衛處的價值；0 = 不建議
+  wHeartKeep: 0,       // 缺血時消耗治療蛋的懲罰（每顆）
   foxCode: DEFAULT_FOX,
 };
 
@@ -239,6 +240,18 @@ export function listActions(b, ctx, P, withChests = false) {
   return acts;
 }
 
+// 搜尋時考慮的行動：補血、放守衛處只有在給了價值時才考慮（預設只看步數，不考慮）
+function searchActions(b, ctx, P, withChests = false) {
+  const acts = listActions(b, ctx, P, withChests);
+  if (P.wHeal > 0 && P.wGuard > 0) return acts;
+  return acts.filter((a) => (a.type !== 'heal' || P.wHeal > 0) && (a.type !== 'guard' || P.wGuard > 0));
+}
+
+// 現在可以補血、放守衛處的行動（給提醒用，不影響建議）
+export function careActions(b, ctx, P) {
+  return listActions(b, makeCtx(ctx), { ...DEFAULT_PARAMS, ...P }).filter((a) => a.type === 'heal' || a.type === 'guard');
+}
+
 export const actionCost = (act) => (act.type === 'chest' ? 0 : 1);
 export const actionKey = (act) => act.type + ':' + act.a + ':' + (act.b ?? act.side ?? '');
 
@@ -287,15 +300,17 @@ export function applyAction(b, act, ctx, P, stable = false) {
 
   if (stable && swapped && !lineAt(nb, act.a) && !lineAt(nb, act.b)) {
     if (nctx.stepsLeft != null) nctx.stepsLeft -= 1;
-    return { board: nb, ctx: nctx, gain: 0, extra: 0, merges: [], opened: 0, chain: 0 };
+    return { board: nb, ctx: nctx, gain: 0, steps: 0, extra: 0, merges: [], opened: 0, chain: 0 };
   }
   const heartsBefore = countCode(nb, HEAL_EGG);
   const res = resolve(nb, swapped, P);
   for (const m of res.merges) gain += mergeValue(m.result, P);
   const extra = res.extra + opened;
-  gain += extra * P.wStep;
   // 寶箱：做出來時先記 9 成價值，點開時拿到步數、扣回那 9 成
-  gain += chestHoldDelta(res.merges, openedCode, P);
+  const hold = chestHoldDelta(res.merges, openedCode, P);
+  gain += extra * P.wStep + hold;
+  // 這一步預計多賺幾步（寶箱照留著的價值算；不含平手參考的小分數），顯示用
+  const steps = extra + (P.wStep > 0 ? hold / P.wStep : 0);
 
   // 缺血時把治療蛋拿去合成：只懲罰「害你不夠補血」的部分
   const missing = nctx.maxHp - nctx.hp;
@@ -305,7 +320,7 @@ export function applyAction(b, act, ctx, P, stable = false) {
     gain -= P.wHeartKeep * (short(heartsAfter) - short(heartsBefore));
   }
   if (nctx.stepsLeft != null) nctx.stepsLeft = nctx.stepsLeft - actionCost(act) + extra;
-  return { board: res.board, ctx: nctx, gain, extra, merges: res.merges, opened, chain: res.chain };
+  return { board: res.board, ctx: nctx, gain, steps, extra, merges: res.merges, opened, chain: res.chain };
 }
 
 // 盤面潛力：相鄰或隔一格的同種道具越多，下一步越容易合成；雪靈狐越接近空的守衛處越好
@@ -368,30 +383,31 @@ function rescueChest(b, P) {
 }
 
 // lv：這是第一步之後的第幾步（1 起算）。st：{tt, deadline, nodes}
+// 回傳 v：排名用的分數（含平手參考的小分數）；s：這條路線預計多賺幾步（一樣打折，不含盤面潛力）
 function bestValue(b, ctx, d, P, lv, st) {
-  if (d <= 0) return { v: potential(b, ctx, P), plan: [] };
+  if (d <= 0) return { v: potential(b, ctx, P), s: 0, plan: [] };
   if (ctx.stepsLeft != null && ctx.stepsLeft <= 0) {
     // 步數歸零就天黑。之後的步驟裡如果還有寶箱，代表可以在那之前點開（下一次計算時會提醒）；
     // 但緊接在第一步之後就沒步數的話來不及了。
     const i = lv >= 2 ? rescueChest(b, P) : -1;
-    if (i < 0) return { v: potential(b, ctx, P), plan: [] };
+    if (i < 0) return { v: potential(b, ctx, P), s: 0, plan: [] };
     const a = { type: 'chest', a: i };
     const r = applyAction(b, a, ctx, P);
-    if (r.ctx.stepsLeft <= 0) return { v: r.gain + potential(r.board, r.ctx, P), plan: [{ a, r }] };
+    if (r.ctx.stepsLeft <= 0) return { v: r.gain + potential(r.board, r.ctx, P), s: r.steps, plan: [{ a, r }] };
     const sub = bestValue(r.board, r.ctx, d, P, lv, st);
-    return { v: r.gain + sub.v, plan: [{ a, r }, ...sub.plan] };
+    return { v: r.gain + sub.v, s: r.steps + sub.s, plan: [{ a, r }, ...sub.plan] };
   }
   if ((++st.nodes & 127) === 0 && now() > st.deadline) throw TIMEOUT;
   const key = d >= 2 ? boardKey(b, ctx, d) : null;
   if (key && st.tt.has(key)) return st.tt.get(key);
-  const acts = listActions(b, ctx, P);
+  const acts = searchActions(b, ctx, P);
   let best;
   if (d === 1) {
-    best = { v: potential(b, ctx, P) * 0.5, plan: [] }; // 什麼都不做的保底（避免負分亂走）
+    best = { v: potential(b, ctx, P) * 0.5, s: 0, plan: [] }; // 什麼都不做的保底（避免負分亂走）
     for (const a of acts) {
       const r = applyAction(b, a, ctx, P, true);
       const v = r.gain + P.discount * potential(r.board, r.ctx, P);
-      if (v > best.v) best = { v, plan: [{ a, r }] };
+      if (v > best.v) best = { v, s: r.steps, plan: [{ a, r }] };
     }
   } else {
     const kids = acts.map((a) => {
@@ -400,13 +416,13 @@ function bestValue(b, ctx, d, P, lv, st) {
     });
     kids.sort((x, y) => y.key - x.key);
     const top = kids.slice(0, beamAt(lv, P));
-    best = { v: -Infinity, plan: [] };
+    best = { v: -Infinity, s: 0, plan: [] };
     for (const k of top) {
       const sub = bestValue(k.r.board, k.r.ctx, d - 1, P, lv + 1, st);
       const v = k.r.gain + P.discount * sub.v;
-      if (v > best.v) best = { v, plan: [k, ...sub.plan] };
+      if (v > best.v) best = { v, s: k.r.steps + P.discount * sub.s, plan: [k, ...sub.plan] };
     }
-    if (!top.length) best = { v: potential(b, ctx, P), plan: [] };
+    if (!top.length) best = { v: potential(b, ctx, P), s: 0, plan: [] };
   }
   if (key) st.tt.set(key, best);
   return best;
@@ -422,10 +438,10 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
   const budget = Math.max(50, Number(P.timeMs) || 0);
   const maxD = Math.max(1, Math.min(12, Math.round(Number(P.depth) || 1)));
   const stable = findGroups(b).length === 0;
-  const roots = listActions(b, ctx, P, true).map((a) => {
+  const roots = searchActions(b, ctx, P, true).map((a) => {
     const r = applyAction(b, a, ctx, P, stable);
     const free = actionCost(a) === 0;
-    return { a, r, free, score: r.gain + (free ? 1 : P.discount) * potential(r.board, r.ctx, P), plan: [], depth: 1 };
+    return { a, r, free, score: r.gain + (free ? 1 : P.discount) * potential(r.board, r.ctx, P), steps: r.steps, plan: [], depth: 1 };
   });
   const st = { tt: new Map(), deadline: Infinity, nodes: 0 };
   let reached = 1, lastTook = 0;
@@ -439,6 +455,7 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       merges: k.r.merges,
       after: k.r.board,
       score: k.score,
+      steps: k.steps,      // 這樣走（照預計的路線）預計多賺幾步，越後面打越多折
       depth: k.depth,
       plan: k.plan.map((p) => ({ action: p.a, gain: p.r.gain, extra: p.r.extra, opened: p.r.opened, chain: p.r.chain, merges: p.r.merges })),
     }))
@@ -460,16 +477,16 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       for (const k of deep) {
         // 點寶箱不扣步數：之後還能走滿同樣多步，也不打折
         const sub = bestValue(k.r.board, k.r.ctx, k.free ? D : D - 1, P, 1, st);
-        const score = k.r.gain + (k.free ? 1 : P.discount) * sub.v;
-        next.push([k, score, sub.plan]);
+        const f = k.free ? 1 : P.discount;
+        next.push([k, k.r.gain + f * sub.v, sub.plan, k.r.steps + f * sub.s]);
       }
     } catch (e) {
       if (e !== TIMEOUT) throw e;
       break;
     }
-    for (const [k, score, plan] of next) {
+    for (const [k, score, plan, steps] of next) {
       if (Math.abs(score - k.score) > 1e-9 || plan.length !== k.plan.length) changed = true;
-      k.score = score; k.plan = plan; k.depth = D;
+      k.score = score; k.plan = plan; k.depth = D; k.steps = steps;
     }
     reached = D;
     lastTook = now() - t;

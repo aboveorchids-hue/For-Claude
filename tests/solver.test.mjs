@@ -1,6 +1,6 @@
 // 用錄影裡實際出現過的盤面驗證規則與搜尋。執行：node tests/solver.test.mjs
 import assert from 'node:assert/strict';
-import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, DEFAULT_PARAMS } from '../js/solver.js';
+import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, DEFAULT_PARAMS } from '../js/solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS } from '../js/learn.js';
 import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, cellName } from '../js/types.js';
 
@@ -49,10 +49,13 @@ test('C3↔C4 在 0.7 秒盤面合成小火龍與水殼，+6 步', () => {
   assert.deepEqual(results, [[T.水殼, a], [T.小火龍, c]].sort());
 });
 
-test('0.7 秒盤面最佳行動是 C3↔C4', () => {
+test('0.7 秒盤面：前兩步內做 C3↔C4（5 個火團 +6），只看步數的路線不比直接做差', () => {
   const res = solve(board07, { hp: 5, maxHp: 5 });
-  console.log('   前三名:', res.slice(0, 3).map((r) => `${fmt(r.action)} 分數 ${r.score.toFixed(1)} +${r.extra}步`).join(' | '));
-  assert.equal(fmt(res[0].action), 'C3↔C4');
+  console.log('   前三名:', res.slice(0, 3).map((r) => `${fmt(r.action)} 預計 +${r.steps.toFixed(2)} 步`).join(' | '));
+  const first2 = [res[0].action, res[0].plan[0] && res[0].plan[0].action].filter(Boolean).map(fmt);
+  assert.ok(first2.includes('C3↔C4'), first2.join(' '));
+  const direct = res.find((r) => fmt(r.action) === 'C3↔C4');
+  assert.ok(res[0].steps >= direct.steps - 1e-9 && direct.steps >= 6 - 1e-9);
 });
 
 // 錄影 65.3 秒：B2（葉芽）往下換到 B3，第 3 排湊成 4 個葉芽，+3 步（第 6 排在畫面外，自行補上）
@@ -77,11 +80,11 @@ test('B2↔B3 湊 4 個葉芽 → +3 步', () => {
 
 test('65.3 秒盤面最佳行動是 B2↔B3', () => {
   const res = solve(board653, { hp: 5, maxHp: 5 });
-  console.log('   前三名:', res.slice(0, 3).map((r) => `${fmt(r.action)} 分數 ${r.score.toFixed(1)} +${r.extra}步`).join(' | '));
+  console.log('   前三名:', res.slice(0, 3).map((r) => `${fmt(r.action)} 預計 +${r.steps.toFixed(2)} 步`).join(' | '));
   assert.equal(fmt(res[0].action), 'B2↔B3');
 });
 
-test('缺血時最上排有治療蛋 → 建議補血', () => {
+test('只看步數：缺血時不建議補血，但提醒列得出來；給了補血價值才會建議', () => {
   const b = parse([
     '治療蛋 水滴 橘蛋 綠蛋 金元寶 葉芽',
     '水滴 橘蛋 綠蛋 金元寶 葉芽 水殼',
@@ -90,14 +93,15 @@ test('缺血時最上排有治療蛋 → 建議補血', () => {
     '金元寶 葉芽 水殼 火團 粉靈 水滴',
     '葉芽 水殼 火團 粉靈 水滴 橘蛋',
   ]);
+  assert.ok(solve(b, { hp: 2, maxHp: 5 }).every((r) => r.action.type !== 'heal'));
+  assert.deepEqual(careActions(b, { hp: 2, maxHp: 5 }).map(fmt), ['heal A1']);
+  assert.deepEqual(careActions(b, { hp: 5, maxHp: 5 }), []);
   // 測試盤面是斜紋排列，深度大時會找到長連鎖；這裡只驗證補血規則本身，用深度 1
-  const res = solve(b, { hp: 2, maxHp: 5 }, { depth: 1 });
+  const res = solve(b, { hp: 2, maxHp: 5 }, { depth: 1, wHeal: 40, wStep: 15, wMerge: 10, wGrowth: 2, wPair: 1.2 });
   assert.equal(res[0].action.type, 'heal');
-  const full = solve(b, { hp: 5, maxHp: 5 });
-  assert.ok(full.every((r) => r.action.type !== 'heal'));
 });
 
-test('雪靈狐在左上角且守衛處空著 → 建議放上守衛處', () => {
+test('只看步數：雪靈狐可以放守衛處時只提醒；給了守衛處價值才會建議', () => {
   const b = parse([
     '雪靈狐 水滴 橘蛋 綠蛋 金元寶 葉芽',
     '水滴 橘蛋 綠蛋 金元寶 葉芽 水殼',
@@ -106,10 +110,11 @@ test('雪靈狐在左上角且守衛處空著 → 建議放上守衛處', () => 
     '金元寶 葉芽 水殼 火團 粉靈 水滴',
     '葉芽 水殼 火團 粉靈 水滴 橘蛋',
   ]);
-  const res = solve(b, { hp: 5, maxHp: 5 }, { depth: 1 });
+  assert.ok(solve(b, { hp: 5, maxHp: 5 }).every((r) => r.action.type !== 'guard'));
+  assert.deepEqual(careActions(b, { hp: 5, maxHp: 5 }).map(fmt), ['guard A1']);
+  assert.deepEqual(careActions(b, { hp: 5, maxHp: 5, guardL: true }), []);
+  const res = solve(b, { hp: 5, maxHp: 5 }, { depth: 1, wGuard: 60, wStep: 15, wMerge: 10, wGrowth: 2, wPair: 1.2 });
   assert.equal(res[0].action.type, 'guard');
-  const taken = solve(b, { hp: 5, maxHp: 5, guardL: true });
-  assert.ok(taken.every((r) => r.action.type !== 'guard'));
 });
 
 test('一層一層加深：時間夠就看滿設定的步數，時間不夠就停在算完的那層', () => {

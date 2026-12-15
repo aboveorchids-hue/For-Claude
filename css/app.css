@@ -93,6 +93,8 @@ main { padding: 0 14px 24px; display: flex; flex-direction: column; gap: 12px; }
 .advice-detail { margin-top: 4px; font-size: 15px; }
 .advice-plan { margin-top: 6px; font-size: 14px; color: var(--muted); }
 .advice-meta { margin-top: 6px; font-size: 12px; color: var(--muted); opacity: 0.8; }
+.advice-care { margin-top: 8px; font-size: 14px; padding: 6px 10px; border-radius: 10px; border-left: 4px solid var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.advice-care:empty { display: none; }
 .advice.idle { border-color: var(--line); }
 .advice.idle .advice-title { font-size: 18px; }
 

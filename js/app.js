@@ -2,7 +2,7 @@ import {
   N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES,
   typeName, typeShort, typeColor, cellName,
 } from './types.js';
-import { solve, findGroups, actionKey, isChest, chainCount, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
+import { solve, findGroups, actionKey, isChest, chainCount, chestValue, careActions, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
@@ -12,7 +12,7 @@ import {
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
-const DATA_VER = 3;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定）
+const DATA_VER = 4;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數）
 const MAX_SAMPLES_PER_TYPE = 60;
 const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest', 'cascadeBonus'];
 const MAX_DIGIT_SAMPLES = 12;          // 每個數字最多留幾筆字型樣本
@@ -52,15 +52,6 @@ const SETTING_DEFS = [
   { key: 'chest2', label: '點開寶箱 Lv2 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { key: 'chest3', label: '點開寶箱 Lv3 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { key: 'chest4', label: '點開寶箱 Lv4 給的步數', min: 0, max: STEP_MAX, step: 1 },
-  { section: '價值權重（分數；除以「1 步的價值」就是值幾步）' },
-  { key: 'wMerge', label: '合成出 Lv1 的價值', min: 0, max: 200, step: 1, desc: (p) => `目前合成出 1 隻 Lv1 ≈ ${inSteps(p.wMerge, p)}` },
-  { key: 'wGrowth', label: '每高一級的倍數', min: 1, max: 5, step: 0.1, desc: (p) => `目前 Lv2 ≈ ${inSteps(p.wMerge * p.wGrowth, p)}、Lv3 ≈ ${inSteps(p.wMerge * p.wGrowth ** 2, p)}、Lv4 ≈ ${inSteps(p.wMerge * p.wGrowth ** 3, p)}。調高 = 更看重養出高等級靈獸，調低 = 更看重多賺步數` },
-  { key: 'wStep', label: '1 步的價值', min: 0, max: 100, step: 1, desc: () => '其他分數都拿這個換算成值幾步；一般不用動，調其他項就好' },
-  { key: 'chestMerge', label: '寶箱留著合成的把握', min: 0, max: 1, step: 0.05, desc: '3 個寶箱合成高一級比各自點開划算（例如 3 個 Lv2 共 30 步，合成 Lv3 給 50 步）。1 = 一定湊得到；0 = 只算點開給的步數。越高越會建議留著寶箱，快沒步數時才點' },
-  { key: 'wHeal', label: '補 1 滴血的價值', min: 0, max: 300, step: 1, desc: (p) => `缺越多越高，剩 2 步以內再加倍。目前缺 1 滴時補 1 滴 ≈ ${inSteps(p.wHeal * 1.2, p)}、缺 3 滴時 ≈ ${inSteps(p.wHeal * 1.6, p)}（滿血 5 滴時）` },
-  { key: 'wGuard', label: '雪靈狐放上守衛處的價值', min: 0, max: 300, step: 1, desc: (p) => `目前 ≈ ${inSteps(p.wGuard, p)}` },
-  { key: 'wHeartKeep', label: '缺血時保留治療蛋（每顆）', min: 0, max: 200, step: 1, desc: (p) => `缺血時把治療蛋拿去合成掉的扣分。目前每顆 ≈ ${inSteps(p.wHeartKeep, p)}` },
-  { key: 'wPair', label: '盤面潛力（相鄰同種道具）', min: 0, max: 20, step: 0.1, desc: () => '同種道具靠在一起的小加分，分數差不多時用來挑；一般不用動' },
   { section: '辨識' },
   { key: 'maxDist', label: '認不得的門檻', min: 0.03, max: 0.6, step: 0.01, desc: '和學過的樣本差距大於這個數，就當作看不清楚' },
   { key: 'unsureMargin', label: '不確定的門檻', min: 1, max: 2, step: 0.01, desc: '第二像的種類差距在這個倍數以內，就標黃圈' },
@@ -140,6 +131,8 @@ function load() {
     }
     if (Array.isArray(d.confirmed)) S.confirmed = new Set(d.confirmed.filter((k) => STEP_KEYS.includes(k)));
     if (d.settings && ver < 3) migrateRulesV3(ver, Array.isArray(d.stepLog) && d.stepLog.length > 0);
+    // v4：價值權重拿掉了（設定頁沒有的參數上面已經恢復成程式的預設值：只看步數）
+    if (d.settings && ver < 4) S.migrated.push('建議改成只看「預計多賺幾步」，價值權重拿掉了；補血、放守衛處改成另外提醒');
   } catch (e) {
     console.warn('讀取儲存資料失敗', e);
   }
@@ -838,6 +831,8 @@ function detailText(r) {
   const parts = [];
   if (r.action.type === 'chest') {
     parts.push(`寶箱 +${r.opened} 步，不扣步數`);
+    const keep = chestValue(S.cur.codes[r.action.a], S.settings);
+    if (keep > r.opened + 0.05) parts.push(`留著湊 3 個合成的話預計值 ≈ ${Math.round(keep * 10) / 10} 步`);
     if (S.game.stepsLeft != null && S.game.stepsLeft <= 1) parts.push('步數歸零就天黑，先點開才能繼續走');
   }
   if (r.merges.length) parts.push((r.action.type === 'swap' ? '合成 ' : '掉下來後合成 ') + describeMerges(r.merges));
@@ -1037,6 +1032,29 @@ function renderMove() {
   setButtons([lm.id, d.extra, lm.reported, choices.join(',')].join('|'), list);
 }
 
+// 預計多賺幾步（越後面的步驟打越多折、做出來的寶箱照留著的價值算，所以有小數）
+function fmtSteps(v) {
+  if (!Number.isFinite(v)) return '—';
+  const x = Math.round(v * 10) / 10;
+  return x < 0 ? `≈ −${-x} 步` : `≈ +${x} 步`;
+}
+
+// 補血、雪靈狐放守衛處：不算進建議（只看步數），可以做的時候另外提醒
+function careText() {
+  if (!S.cur || !S.cur.codes) return '';
+  const g = S.game;
+  const acts = careActions(S.cur.codes, gameCtx(), S.settings);
+  if (!acts.length) return '';
+  const last = g.stepsLeft === 1 ? '只剩 1 步，用掉就天黑。' : '';
+  const lines = [];
+  const heals = acts.filter((a) => a.type === 'heal').map((a) => cellName(a.a));
+  if (heals.length) lines.push(`缺血（${g.hp}/${g.maxHp}）：${heals.join('、')} 的治療蛋可以拖到巢穴補血。`);
+  for (const a of acts.filter((x) => x.type === 'guard')) {
+    lines.push(`${cellName(a.a)} 的雪靈狐可以放上${a.side === 'L' ? '左' : '右'}邊的守衛處。`);
+  }
+  return `提醒：${lines.join('')}要花 1 步、不會多給步數，所以沒算進上面的建議，做不做你決定。${last}`;
+}
+
 function renderAdvice() {
   const card = $('adviceCard'), alt = $('altCard');
   const has = S.cur && S.cur.codes;
@@ -1048,9 +1066,11 @@ function renderAdvice() {
     $('adviceDetail').textContent = '可能是夜晚（靈獸防守中）或被對話框蓋住。白天一開始就會自動顯示建議。';
     $('advicePlan').textContent = '';
     $('adviceMeta').textContent = '';
+    $('adviceCare').textContent = '';
     return;
   }
   if (!has) { card.hidden = true; alt.hidden = true; return; }
+  $('adviceCare').textContent = careText();
   card.hidden = false;
   const res = S.results;
   const meta = $('adviceMeta');
@@ -1078,8 +1098,8 @@ function renderAdvice() {
   $('adviceDetail').textContent = detailText(r);
   const keepChest = r.action.type !== 'chest' && S.cur.codes.some(isChest)
     ? '盤面上的寶箱先留著湊 3 個合成（比較划算），快沒步數時會提醒你點開。' : '';
-  $('advicePlan').textContent = (r.plan.length
-    ? `之後預計：${r.plan.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}）` : '')).join(' → ')}。有新道具掉下來後會重新計算。`
+  $('advicePlan').textContent = `這條路線預計多賺 ${fmtSteps(r.steps)}。` + (r.plan.length
+    ? `之後：${r.plan.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}）` : '')).join(' → ')}。有新道具掉下來後會重新計算。`
     : '') + keepChest;
   const list = $('altList');
   list.innerHTML = '';
@@ -1090,7 +1110,7 @@ function renderAdvice() {
     t.textContent = `${i + 1}. ${shortAction(x.action)} · ${detailText(x) || '—'}`;
     const sc = document.createElement('span');
     sc.className = 'alt-score';
-    sc.textContent = Math.round(x.score) + ' 分';
+    sc.textContent = fmtSteps(x.steps);
     li.append(t, sc);
     li.addEventListener('click', () => { S.altIndex = i; renderAdvice(); renderBoard(); });
     list.appendChild(li);
@@ -1728,8 +1748,7 @@ function renderSettings() {
     form.append(lab, input);
     if (d.desc) {
       const ds = document.createElement('div');
-      ds.className = 'desc';
-      if (typeof d.desc === 'function') { ds.dataset.key = d.key; ds.textContent = d.desc(S.settings); } else ds.textContent = d.desc;
+      ds.className = 'desc'; ds.textContent = d.desc;
       form.appendChild(ds);
     }
   }
@@ -1748,24 +1767,7 @@ function renderSettings() {
     : '額外步數的規則都確認過了，之後只會照畫面更新剩餘步數，不會再改設定。';
 }
 
-// 分數換算成「值幾步」
-function inSteps(v, p) {
-  const ws = Number(p.wStep);
-  if (!(ws > 0)) return '—';
-  const x = v / ws;
-  return `${x >= 10 ? Math.round(x) : Math.round(x * 10) / 10} 步`;
-}
-
-// 說明文字裡有隨設定變動的數字（例如「≈ 3 步」）：設定改了就更新
-function refreshSettingDescs() {
-  for (const el of document.querySelectorAll('#settingsForm .desc[data-key]')) {
-    const d = SETTING_DEFS.find((x) => x.key === el.dataset.key);
-    if (d && typeof d.desc === 'function') el.textContent = d.desc(S.settings);
-  }
-}
-
 function settingsChanged() {
-  refreshSettingDescs();
   save();
   restartTimer();
   S.solvedKey = '';
