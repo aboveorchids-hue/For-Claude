@@ -95,6 +95,24 @@ main { padding: 0 14px 24px; display: flex; flex-direction: column; gap: 12px; }
 .advice.idle { border-color: var(--line); }
 .advice.idle .advice-title { font-size: 18px; }
 
+/* 上一步 */
+.movecard { padding: 12px 14px; }
+.mv-head { display: flex; align-items: center; gap: 8px; }
+.mv-title { font-weight: 700; font-size: 16px; }
+.mv-undo {
+  margin-left: auto; font-size: 13px; min-height: 32px; padding: 4px 10px; color: var(--muted);
+}
+.mv-detail { margin-top: 2px; font-size: 14px; }
+.mv-ask { margin-top: 6px; font-size: 13px; color: var(--muted); }
+.mv-ask:empty, .mv-btns:empty { display: none; }
+.mv-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+button.mv-btn {
+  min-width: 46px; min-height: 38px; padding: 4px 8px; font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+button.mv-btn.pred { border-color: var(--hi); border-width: 2px; }
+button.mv-btn.chosen { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+
 .board-wrap { position: relative; }
 .board-canvas {
   display: block; width: 100%; max-width: 560px; margin: 0 auto;
@@ -119,9 +137,10 @@ main { padding: 0 14px 24px; display: flex; flex-direction: column; gap: 12px; }
 button.step { min-width: 40px; padding: 6px 0; font-size: 18px; }
 button.toggle.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 #stepsInput {
-  font: inherit; width: 120px; padding: 7px 10px; border-radius: 10px;
+  font: inherit; width: 110px; padding: 7px 10px; border-radius: 10px;
   border: 1px solid var(--line); background: var(--bg); color: var(--ink);
 }
+#stepsInput.need { border: 2px solid var(--hi); }
 
 /* 校正 */
 .calib-wrap { position: relative; }

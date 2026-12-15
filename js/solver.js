@@ -3,11 +3,13 @@
 // 規則（根據玩法說明和錄影整理）：
 // - 每次行動扣 1 步：交換上下左右相鄰的兩格（不必湊成三消）、
 //   把最上排的治療蛋拖到巢穴補血、把守衛處正下方（最上排最左或最右）的雪靈狐放上守衛處。
+// - 點一下寶箱：寶箱消失、給步數，不扣步數（寶箱 Lv1 +2，更高等級的由使用者回報學習）。
 // - 同一橫排或直行 3 個以上相同道具會合成 1 個高一級的道具，
 //   落在交換過去的那一格；其餘格子空出，上方道具往下掉，最上面補新道具（無法預知）。
-// - 額外步數：(合成數量 − 3) × (等級 + 2)，等級指被合成的道具等級（蛋 = 0）。
-//   錄影實測：4 個葉芽(Lv1) +3、5 個火團(Lv1) +6。金元寶合成寶箱 +2。
-//   連鎖消除另有獎勵（數值未知，預設每組 +1，可在設定調整）。
+// - 額外步數：(合成數量 − 3) × 每多 1 個的步數，依被合成的道具等級而定（蛋 = Lv0）。
+//   預設 Lv0 2、Lv1 3、Lv2 4、Lv3 5；錄影實測：4 個葉芽(Lv1) +3、5 個火團(Lv1) +6。
+//   金元寶合成寶箱本身不給步數，要點開才給。
+//   連鎖消除另有獎勵（數值未知，預設每組 +1）。這些數字都會從使用者回報的步數學習。
 
 import {
   N, EMPTY, UNKNOWN, HEAL_EGG, DEFAULT_FOX, GOLD,
@@ -18,16 +20,16 @@ export const DEFAULT_PARAMS = {
   depth: 3,            // 往後看幾步
   beam: 14,            // 第 3 步以後每層只展開最好的幾個
   discount: 0.85,      // 越後面的步驟越不確定（會有新道具掉下來、連鎖規則未完全確認）
-  // 額外步數公式
-  extraMul: 1,
-  extraOffset: 2,
-  chestBonus: 2,
-  cascadeBonus: 1,
+  // 額外步數：合成數量每多 1 個（超過 3 個的部分）給的步數，依被合成的道具等級
+  ex0: 2, ex1: 3, ex2: 4, ex3: 5,
+  cascadeBonus: 1,     // 每一組連鎖合成給的步數
+  // 點開寶箱給的步數（Lv1 已知 +2，其他是估計值，會學習）
+  chest1: 2, chest2: 4, chest3: 6, chest4: 8,
   // 價值權重
   wMerge: 10,          // 合成出 Lv1 的價值
   wGrowth: 2,          // 每高一級價值乘以這個倍數
-  wChest: 12,          // 合成寶箱的價值
   wStep: 15,           // 1 步的價值
+  chestHold: 0.9,      // 寶箱一做出來就先算它 9 成的價值（點開才拿到剩下的）
   wHeal: 40,           // 補 1 滴血的價值（缺越多越高）
   wGuard: 60,          // 雪靈狐放上守衛處的價值
   wHeartKeep: 18,      // 缺血時消耗治療蛋的懲罰（每顆）
@@ -112,12 +114,35 @@ export function gravity(b) {
   }
 }
 
+function perExtra(L, P) {
+  const v = L === 0 ? P.ex0 : L === 1 ? P.ex1 : L === 2 ? P.ex2 : L === 3 ? P.ex3 : 0;
+  return +v || 0;
+}
+
 export function extraFor(code, n, wave, P) {
-  const L = levelOf(code);
-  let ex = Math.max(0, n - 3) * (L + P.extraOffset) * P.extraMul;
-  if (lineageOf(code) === GOLD && L === 0) ex += P.chestBonus;
-  if (wave > 0) ex += P.cascadeBonus;
+  let ex = n > 3 ? (n - 3) * perExtra(levelOf(code), P) : 0;
+  if (wave > 0) ex += +P.cascadeBonus || 0;
   return ex;
+}
+
+export const isChest = (c) => lineageOf(c) === GOLD && levelOf(c) >= 1;
+
+// 點開寶箱給的步數
+export function chestReward(code, P) {
+  const L = levelOf(code);
+  const v = L === 1 ? P.chest1 : L === 2 ? P.chest2 : L === 3 ? P.chest3 : L === 4 ? P.chest4 : undefined;
+  return v != null && Number.isFinite(+v) ? +v : 2 * L;
+}
+
+// 這次行動讓盤面上寶箱「先算進去的價值」改變多少（做出寶箱 +、用掉或點開寶箱 −）
+function chestHoldDelta(merges, openedCode, P) {
+  let v = 0;
+  if (openedCode != null) v -= chestReward(openedCode, P);
+  for (const m of merges) {
+    if (isChest(m.result)) v += chestReward(m.result, P);
+    if (isChest(m.code)) v -= chestReward(m.code, P) * m.n;
+  }
+  return v * P.wStep * P.chestHold;
 }
 
 // 處理合成與掉落，直到盤面穩定。swapped：這次被移動的格子（合成結果優先落在這裡）
@@ -146,7 +171,8 @@ export function resolve(b0, swapped, P) {
 
 // ---------- 行動 ----------
 
-export function listActions(b, ctx, P) {
+// withChests：是否列出「點開寶箱」（不扣步數）。搜尋樹裡面不展開它，只在第一步考慮。
+export function listActions(b, ctx, P, withChests = false) {
   const acts = [];
   for (let r = 0; r < N; r++) {
     for (let c = 0; c < N; c++) {
@@ -160,8 +186,12 @@ export function listActions(b, ctx, P) {
   }
   if (!ctx.guardL && b[0] === P.foxCode) acts.push({ type: 'guard', a: 0, side: 'L' });
   if (!ctx.guardR && b[N - 1] === P.foxCode) acts.push({ type: 'guard', a: N - 1, side: 'R' });
+  if (withChests) for (let i = 0; i < N * N; i++) if (isChest(b[i])) acts.push({ type: 'chest', a: i });
   return acts;
 }
+
+export const actionCost = (act) => (act.type === 'chest' ? 0 : 1);
+export const actionKey = (act) => act.type + ':' + act.a + ':' + (act.b ?? act.side ?? '');
 
 function countCode(b, code) {
   let n = 0;
@@ -170,9 +200,10 @@ function countCode(b, code) {
 }
 
 export function mergeValue(resultCode, P) {
+  // 寶箱的價值另外算（見 chestHoldValue），這裡只算靈獸
+  if (lineageOf(resultCode) === GOLD) return 0;
   const L = levelOf(resultCode);
-  const base = lineageOf(resultCode) === GOLD ? P.wChest : P.wMerge;
-  return base * Math.pow(P.wGrowth, L - 1);
+  return P.wMerge * Math.pow(P.wGrowth, L - 1);
 }
 
 // 套用一個行動，回傳新盤面、得分與說明資料
@@ -181,6 +212,8 @@ export function applyAction(b, act, ctx, P) {
   const nctx = { ...ctx };
   let gain = 0;
   let swapped = null;
+  let opened = 0;     // 點開的寶箱給的步數
+  let openedCode = null;
   if (act.type === 'swap') {
     const t = nb[act.a]; nb[act.a] = nb[act.b]; nb[act.b] = t;
     swapped = [act.a, act.b];
@@ -195,13 +228,20 @@ export function applyAction(b, act, ctx, P) {
     gain += P.wGuard;
     nb[act.a] = EMPTY;
     if (act.side === 'L') nctx.guardL = true; else nctx.guardR = true;
+  } else if (act.type === 'chest') {
+    openedCode = b[act.a];
+    opened = chestReward(openedCode, P);
+    nb[act.a] = EMPTY;
   }
   if (act.type !== 'swap') gravity(nb);
 
   const heartsBefore = countCode(nb, HEAL_EGG);
   const res = resolve(nb, swapped, P);
   for (const m of res.merges) gain += mergeValue(m.result, P);
-  gain += res.extra * P.wStep;
+  const extra = res.extra + opened;
+  gain += extra * P.wStep;
+  // 寶箱：做出來時先記 9 成價值，點開時拿到步數、扣回那 9 成
+  gain += chestHoldDelta(res.merges, openedCode, P);
 
   // 缺血時把治療蛋拿去合成：只懲罰「害你不夠補血」的部分
   const missing = nctx.maxHp - nctx.hp;
@@ -210,8 +250,8 @@ export function applyAction(b, act, ctx, P) {
     const short = (h) => Math.max(0, missing - h);
     gain -= P.wHeartKeep * (short(heartsAfter) - short(heartsBefore));
   }
-  if (nctx.stepsLeft != null) nctx.stepsLeft = nctx.stepsLeft - 1 + res.extra;
-  return { board: res.board, ctx: nctx, gain, extra: res.extra, merges: res.merges };
+  if (nctx.stepsLeft != null) nctx.stepsLeft = nctx.stepsLeft - actionCost(act) + extra;
+  return { board: res.board, ctx: nctx, gain, extra, merges: res.merges, opened };
 }
 
 // 盤面潛力：相鄰或隔一格的同種道具越多，下一步越容易合成；雪靈狐越接近空的守衛處越好
@@ -276,19 +316,24 @@ export function solve(board, ctxIn, paramsIn = {}) {
   const b = Int8Array.from(board);
   let depth = P.depth;
   if (ctx.stepsLeft != null) depth = Math.max(1, Math.min(depth, ctx.stepsLeft));
-  const acts = listActions(b, ctx, P);
+  const acts = listActions(b, ctx, P, true);
   const results = [];
   for (const a of acts) {
     const r = applyAction(b, a, ctx, P);
-    const sub = bestValue(r.board, r.ctx, depth - 1, P);
+    // 點寶箱不扣步數：之後還能走滿同樣多步，也不打折
+    const free = actionCost(a) === 0;
+    let subDepth = depth - 1;
+    if (free) subDepth = r.ctx.stepsLeft != null ? Math.max(0, Math.min(P.depth, r.ctx.stepsLeft)) : depth;
+    const sub = bestValue(r.board, r.ctx, subDepth, P);
     results.push({
       action: a,
       gain: r.gain,
       extra: r.extra,
+      opened: r.opened,
       merges: r.merges,
       after: r.board,
-      score: r.gain + P.discount * sub.v,
-      plan: sub.plan.map((k) => ({ action: k.a, gain: k.r.gain, extra: k.r.extra, merges: k.r.merges })),
+      score: r.gain + (free ? 1 : P.discount) * sub.v,
+      plan: sub.plan.map((k) => ({ action: k.a, gain: k.r.gain, extra: k.r.extra, opened: k.r.opened, merges: k.r.merges })),
     });
   }
   results.sort((x, y) => y.score - x.score);

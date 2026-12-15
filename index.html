@@ -33,6 +33,7 @@
         <li>第一次會請你<b>校正棋盤</b>：把框線對齊 6×6 的格子。</li>
         <li>接著<b>標記道具</b>：長得一樣的格子會分成一組，每組選一次是什麼就好。</li>
         <li>之後畫面一停下來，這裡就會顯示最好的下一步。認錯的格子直接點它改正。</li>
+        <li>剩餘步數填一次就好，之後每走一步會自動更新；在「上一步」卡片點實際加了幾步，網頁會學起來。</li>
       </ol>
     </div>
 
@@ -42,6 +43,16 @@
         <div id="adviceDetail" class="advice-detail"></div>
         <div id="advicePlan" class="advice-plan"></div>
       </div>
+    </div>
+
+    <div id="moveCard" class="card movecard" hidden>
+      <div class="mv-head">
+        <span id="mvTitle" class="mv-title"></span>
+        <button id="mvUndo" class="mv-undo" hidden>不是這步</button>
+      </div>
+      <div id="mvDetail" class="mv-detail"></div>
+      <div id="mvAsk" class="mv-ask"></div>
+      <div id="mvBtns" class="mv-btns"></div>
     </div>
 
     <div id="boardWrap" class="board-wrap" hidden>
@@ -71,7 +82,10 @@
       </div>
       <div class="gs-row">
         <label class="gs-label" for="stepsInput">剩餘步數</label>
-        <input id="stepsInput" type="number" inputmode="numeric" min="0" max="99" placeholder="不填也可以">
+        <button class="step" data-act="steps-" aria-label="剩餘步數減 1">−</button>
+        <input id="stepsInput" type="number" inputmode="numeric" min="0" max="999" placeholder="不填也可以">
+        <button class="step" data-act="steps+" aria-label="剩餘步數加 1">＋</button>
+        <span id="stepsNote" class="gs-sub"></span>
       </div>
     </div>
   </section>
@@ -130,10 +144,12 @@
       <div id="settingsForm" class="settings-form"></div>
       <h3>學習資料</h3>
       <p class="hint" id="sampleInfo"></p>
+      <p class="hint" id="stepLogInfo"></p>
       <div class="row wrap">
         <button id="exportData">匯出</button>
         <button id="importData">匯入</button>
-        <button id="clearSamples" class="danger">清除學習資料</button>
+        <button id="clearSamples" class="danger">清除道具樣本</button>
+        <button id="clearStepLog" class="danger">清除步數紀錄</button>
         <button id="resetSettings">設定恢復預設</button>
       </div>
       <textarea id="dataBox" class="data-box" hidden placeholder="把匯出的文字貼在這裡，再按一次「匯入」"></textarea>
