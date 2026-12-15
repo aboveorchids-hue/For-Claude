@@ -117,6 +117,49 @@ test('只看步數：雪靈狐可以放守衛處時只提醒；給了守衛處�
   assert.equal(res[0].action.type, 'guard');
 });
 
+// 錄影 122 秒的盤面（B6 看不清楚）：附近沒有能多賺步數的走法
+const board122 = Int8Array.from([
+  '橘蛋 橘蛋 水滴 治療蛋 治療蛋 水滴',
+  '水滴 粉靈 火團 金元寶 火團 綠蛋',
+  '橘蛋 葉苞 金元寶 粉靈 綠蛋 水滴',
+  '水滴 水滴 橘蛋 粉靈 火團 水龜',
+  '治療蛋 小火龍 雪靈狐 葉芽 水滴 治療蛋',
+  '葉芽 ? 雪靈狐 小火龍 火團 橘蛋',
+].flatMap((r) => r.split(' ').map((n) => (n === '?' ? UNKNOWN : T[n]))));
+const pair = (a) => [a.a, a.b].sort((x, y) => x - y).join('-');
+
+test('沒步數可賺時照建議一直走：不會走回走過的盤面（不會換回來，也不會兩組交換輪流換）', () => {
+  for (const depth of [3, 4, 5, 6]) {
+    const ctx = { hp: 5, maxHp: 5, guardL: true, guardR: true, stepsLeft: 15 };
+    let b = Int8Array.from(board122);
+    const seen = [b.join(',')];
+    for (let k = 0; k < 10; k++) {
+      const top = solve(b, { ...ctx, recent: seen.slice(-12) }, { timeMs: 20000, depth })[0];
+      if (!top || top.action.type !== 'swap') break;
+      const r = applyAction(b, top.action, ctx, DEFAULT_PARAMS);
+      if (r.merges.length) break;
+      assert.ok(!seen.includes(r.board.join(',')), `看 ${depth} 步：第 ${k + 1} 步 ${fmt(top.action)} 走回走過的盤面`);
+      seen.push(r.board.join(',')); b = r.board;
+    }
+  }
+});
+
+test('走回走過的盤面只在排名時扣分（多賺的步數照算），其他走法不受影響', () => {
+  const ctx = { hp: 5, maxHp: 5, guardL: true, guardR: true, stepsLeft: 10 };
+  const res = solve(board122, ctx, { timeMs: 20000, depth: 4 });
+  const s0 = res.find((x) => x.action.type === 'swap' && !x.merges.length);
+  // 走了 s0 之後：換回來就是走回原本的盤面
+  const after = applyAction(board122, s0.action, ctx, DEFAULT_PARAMS).board;
+  const res2 = solve(after, { ...ctx, recent: [board122.join(',')] }, { timeMs: 20000, depth: 4 });
+  for (const x of res2) {
+    const back = x.action.type === 'swap' && pair(x.action) === pair(s0.action);
+    assert.ok(Math.abs(x.score - x.rank - (back ? DEFAULT_PARAMS.undoPenalty : 0)) < 1e-9, fmt(x.action));
+  }
+  for (let i = 1; i < res2.length; i++) assert.ok(res2[i - 1].rank >= res2[i].rank);
+  const plain = solve(after, ctx, { timeMs: 20000, depth: 4 });
+  assert.deepEqual(plain.map((x) => x.score), plain.map((x) => x.rank), '沒給最近的盤面：不扣分');
+});
+
 test('一層一層加深：時間夠就看滿設定的步數，時間不夠就停在算完的那層', () => {
   const info = {};
   let t0 = performance.now();

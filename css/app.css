@@ -95,6 +95,15 @@ main { padding: 0 14px 24px; display: flex; flex-direction: column; gap: 12px; }
 .advice-meta { margin-top: 6px; font-size: 12px; color: var(--muted); opacity: 0.8; }
 .advice-care { margin-top: 8px; font-size: 14px; padding: 6px 10px; border-radius: 10px; border-left: 4px solid var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
 .advice-care:empty { display: none; }
+/* 建議卡片最上面：剩餘步數（大字）和自動追蹤開關 */
+.advice-steps { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.steps-big-wrap { display: flex; flex-direction: column; min-width: 0; }
+.steps-big { font-size: 34px; font-weight: 800; line-height: 1.1; color: var(--accent); font-variant-numeric: tabular-nums; }
+.steps-big.low { color: #c0392b; }
+.steps-big.off { font-size: 18px; color: var(--muted); }
+.steps-big-note { font-size: 13px; color: var(--muted); }
+.steps-big-note:empty { display: none; }
+.steps-track { margin-left: auto; flex: none; }
 .advice.idle { border-color: var(--line); }
 .advice.idle .advice-title { font-size: 18px; }
 

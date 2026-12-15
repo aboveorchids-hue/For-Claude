@@ -23,6 +23,7 @@ const BOARD_MARGIN = 20; // 棋盤圖左邊、上面留給座標文字的寬度�
 const DEFAULT_SETTINGS = {
   ...DEFAULT_PARAMS,
   scanMs: 700,
+  trackSteps: true,     // 自動追蹤剩餘步數；關掉時建議不管步數
   readSteps: true,
   dawnSteps: 5,
   maxDist: 0.25,
@@ -36,6 +37,7 @@ const SETTING_DEFS = [
   { key: 'timeMs', label: '每次最多想多久（毫秒）', min: 200, max: 10000, step: 100, desc: '越久看得越深；1500 大約可以看 6 步' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { section: '剩餘步數' },
+  { key: 'trackSteps', label: '自動追蹤剩餘步數', type: 'bool', desc: '關掉時不讀畫面上的步數、不自動扣步數，建議也不管剩幾步（建議卡片最上面也可以切換）' },
   { key: 'readSteps', label: '讀遊戲畫面左上角的步數', type: 'bool', desc: '步數框的位置在「校正棋盤」調整' },
   { key: 'dawnSteps', label: '天亮時的步數', min: 0, max: 99, step: 1, desc: '步數歸零進入黑夜，天亮時刷新成這個數' },
   { section: '額外步數（每條規則第一次遇到時問你一次，確認後就固定）' },
@@ -87,6 +89,7 @@ const S = {
   trackedKey: '',        // 已經比對過的盤面
   lastMove: null,        // 剛剛偵測到的行動（見 trackMove）
   confirmed: new Set(DEFAULT_CONFIRMED), // 確認過的額外步數規則（之後固定，不再自動改）
+  recent: [],            // 最近走過的盤面（見 rememberBoard）
   dark: null,            // 棋盤被蓋住的期間 {since, steps}
   note: null,            // 'newday' | 'check'
   // 讀畫面上的步數
@@ -255,13 +258,24 @@ function addSamples(snap, i, code) {
   }
 }
 
+// 自動追蹤剩餘步數（使用者可以關掉：關掉時建議不管剩幾步）
+const tracking = () => S.settings.trackSteps !== false;
+
 function gameCtx() {
-  return { ...S.game };
+  return { ...S.game, stepsLeft: tracking() ? S.game.stepsLeft : null };
 }
 
 function gameKey() {
-  const g = S.game;
+  const g = gameCtx();
   return [g.hp, g.maxHp, g.guardL, g.guardR, g.stepsLeft, JSON.stringify(S.settings)].join('|');
+}
+
+// 最近走過的盤面：建議時避開「走回去」的交換（把剛剛的交換換回來、兩組交換輪流換，都等於白走）
+const RECENT_BOARDS = 12;
+function rememberBoard(key) {
+  S.recent = S.recent.filter((k) => k !== key);
+  S.recent.push(key);
+  if (S.recent.length > RECENT_BOARDS) S.recent.shift();
 }
 
 // ---------- 畫面來源 ----------
@@ -445,7 +459,7 @@ function makeWorker() {
 
 function runSolve() {
   if (!S.cur || !S.cur.codes) return;
-  const job = { id: ++jobSeq, board: Array.from(S.cur.codes), ctx: gameCtx(), params: { ...S.settings } };
+  const job = { id: ++jobSeq, board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent] }, params: { ...S.settings } };
   S.results = []; S.altIndex = 0; S.solveInfo = null;
   if (workerOk) {
     // 上一個還沒算完的盤面已經過時：直接停掉重開
@@ -500,6 +514,7 @@ function trackMove(codes) {
     if (prev.steps != null) S.prevStable.steps = prev.steps;
     return;
   }
+  rememberBoard(prev.key);
   const lm = {
     id: Date.now(), from: prev.codes, toKey: codes.join(','), hint, det, reported: null,
     stepsBefore: prev.steps,           // 上一個盤面時畫面上的步數（讀得到的話）
@@ -517,7 +532,7 @@ function applyMoveEffects(lm) {
   lm.applied = null; // 套用到剩餘步數的額外步數；null 表示沒有連動
   if (d.kind !== 'move') return;
   const extra = lm.reported ?? d.extra;
-  if (g.stepsLeft != null) {
+  if (g.stepsLeft != null && tracking()) {
     const before = g.stepsLeft;
     g.stepsLeft = Math.max(0, before - d.cost + extra);
     lm.effects.steps = g.stepsLeft - before;
@@ -651,6 +666,7 @@ function undoMove() {
 function afterDark() {
   const d = S.dark;
   S.dark = null;
+  if (!tracking()) return;
   if (d.steps != null && d.steps <= 0) {
     const ds = Math.round(Number(S.settings.dawnSteps));
     S.game.stepsLeft = ds > 0 ? ds : null;
@@ -695,7 +711,7 @@ function grabStepImage(r = stepRectPx()) {
 // 跟推算不一樣時再多等一次，避免讀到「+3」動畫途中的數字。
 function stepReading(key, force) {
   const o = S.ocr;
-  if (!S.settings.readSteps) { o.rd = null; return; }
+  if (!S.settings.readSteps || !tracking()) { o.rd = null; return; }
   const img = grabStepImage();
   if (!img) { o.rd = null; return; }
   const rd = readCounter(img, S.digits);
@@ -833,7 +849,8 @@ function detailText(r) {
     parts.push(`寶箱 +${r.opened} 步，不扣步數`);
     const keep = chestValue(S.cur.codes[r.action.a], S.settings);
     if (keep > r.opened + 0.05) parts.push(`留著湊 3 個合成的話預計值 ≈ ${Math.round(keep * 10) / 10} 步`);
-    if (S.game.stepsLeft != null && S.game.stepsLeft <= 1) parts.push('步數歸零就天黑，先點開才能繼續走');
+    const sl = gameCtx().stepsLeft;
+    if (sl != null && sl <= 1) parts.push('步數歸零就天黑，先點開才能繼續走');
   }
   if (r.merges.length) parts.push((r.action.type === 'swap' ? '合成 ' : '掉下來後合成 ') + describeMerges(r.merges));
   else if (r.action.type === 'swap') {
@@ -878,7 +895,7 @@ function setButtonsIn(box, sig, list) {
 function renderAsk() {
   const card = $('askCard');
   const a = S.ask;
-  if (!a || S.view !== 'main' || (S.cur && S.cur.dark)) { card.hidden = true; return; }
+  if (!a || !tracking() || S.view !== 'main' || (S.cur && S.cur.dark)) { card.hidden = true; return; }
   card.hidden = false;
   if (a.kind === 'conflict') {
     $('askTitle').textContent = '畫面上的步數是？';
@@ -964,7 +981,8 @@ function renderMove() {
   const setButtons = (sig, list) => setButtonsIn(btns, sig, list);
   $('mvUndo').hidden = true;
   $('mvAsk').textContent = '';
-  if (!lm || lm.det.kind !== 'move') setButtons('', []);
+  if (!lm || lm.det.kind !== 'move' || !tracking()) setButtons('', []);
+  if (!tracking()) { card.hidden = true; return; } // 不追蹤步數：上一步加了幾步不用問
   if (!lm) {
     if (S.note === 'newday') {
       card.hidden = false;
@@ -1042,8 +1060,8 @@ function fmtSteps(v) {
 // 補血、雪靈狐放守衛處：不算進建議（只看步數），可以做的時候另外提醒
 function careText() {
   if (!S.cur || !S.cur.codes) return '';
-  const g = S.game;
-  const acts = careActions(S.cur.codes, gameCtx(), S.settings);
+  const g = gameCtx();
+  const acts = careActions(S.cur.codes, g, S.settings);
   if (!acts.length) return '';
   const last = g.stepsLeft === 1 ? '只剩 1 步，用掉就天黑。' : '';
   const lines = [];
@@ -1256,7 +1274,24 @@ function arrow(g, p, q, color, secondary, both) {
   if (both) head(a, ang + Math.PI);
 }
 
+// 建議卡片最上面的大字：剩幾步、自動追蹤開關
+function renderStepsBig() {
+  const on = tracking(), n = S.game.stepsLeft;
+  const big = $('stepsBig');
+  big.textContent = !on ? '不追蹤步數' : n == null ? '剩 ? 步' : `剩 ${n} 步`;
+  big.classList.toggle('off', !on);
+  big.classList.toggle('low', on && n != null && n <= 1);
+  $('stepsBigNote').textContent = !on ? '建議不管剩幾步'
+    : n == null ? (S.settings.readSteps ? '還沒讀到畫面上的步數，也可以在下面填' : '在下面填一次，之後每步自動更新') : '';
+  const t = $('trackSteps');
+  t.textContent = '自動追蹤：' + (on ? '開' : '關');
+  t.classList.toggle('on', on);
+  t.setAttribute('aria-pressed', on ? 'true' : 'false');
+}
+
 function renderGame() {
+  renderStepsBig();
+  $('stepsRow').hidden = !tracking();
   const gm = S.game;
   $('hpText').textContent = `${gm.hp} / ${gm.maxHp}`;
   $('guardL').textContent = '左：' + (gm.guardL ? '有' : '空');
@@ -1768,9 +1803,26 @@ function renderSettings() {
 }
 
 function settingsChanged() {
+  if (S.settings.trackSteps === false) stopTracking();
   save();
   restartTimer();
   S.solvedKey = '';
+}
+
+// 關掉自動追蹤：忘掉剩餘步數（之後再打開時重新讀畫面或重填，不會用到過時的數字），不再問步數
+function stopTracking() {
+  S.game.stepsLeft = null;
+  S.ask = null;
+  S.note = null;
+  S.ocr.rd = null; S.ocr.key = ''; S.ocr.n = 0;
+}
+
+function setTracking(on) {
+  S.settings.trackSteps = on;
+  if (on) { S.ocr.key = ''; S.ocr.n = 0; } // 下一次盤面穩定時重新讀畫面上的步數
+  settingsChanged();
+  if (S.cur && S.cur.codes) runSolve(); else renderAll();
+  setStatus(on ? '自動追蹤剩餘步數：開' : '不追蹤剩餘步數：建議不管剩幾步', 'ok');
 }
 
 // ---------- 事件 ----------
@@ -1849,6 +1901,7 @@ function bind() {
   });
 
   $('boardCanvas').addEventListener('click', onBoardTap);
+  $('trackSteps').addEventListener('click', () => setTracking(!tracking()));
 
   document.querySelector('.gamestate').addEventListener('click', (e) => {
     const act = e.target.dataset && e.target.dataset.act;
@@ -1948,4 +2001,4 @@ if (S.migrated.length) {
 
 // 測試和除錯用：idle() 等建議算完
 const idle = () => new Promise((res) => { const w = () => (S.solving ? setTimeout(w, 20) : res()); w(); });
-window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, confirmRule, skipRule, idle };
+window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, confirmRule, skipRule, idle, trackMove, gameCtx };

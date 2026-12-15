@@ -33,11 +33,18 @@
         <li>第一次會請你<b>校正棋盤</b>：把框線對齊 6×6 的格子。</li>
         <li>接著<b>標記道具</b>：長得一樣的格子會分成一組，每組選一次是什麼就好。</li>
         <li>之後畫面一停下來，這裡就會顯示最好的下一步。認錯的格子直接點它改正。</li>
-        <li>剩餘步數會直接讀遊戲畫面左上角的數字（第一次請你教一次是幾）。額外步數的規則第一次遇到時會問你一次，確認後就固定。</li>
+        <li>剩餘步數會直接讀遊戲畫面左上角的數字（第一次請你教一次是幾），用大字顯示在建議最上面；不想追蹤時按旁邊的「自動追蹤」關掉。額外步數的規則第一次遇到時會問你一次，確認後就固定。</li>
       </ol>
     </div>
 
     <div id="adviceCard" class="card advice" hidden>
+      <div class="advice-steps">
+        <div class="steps-big-wrap">
+          <span id="stepsBig" class="steps-big"></span>
+          <span id="stepsBigNote" class="steps-big-note"></span>
+        </div>
+        <button id="trackSteps" class="toggle steps-track" aria-pressed="true">自動追蹤：開</button>
+      </div>
       <div class="advice-main">
         <div id="adviceTitle" class="advice-title"></div>
         <div id="adviceDetail" class="advice-detail"></div>
@@ -94,7 +101,7 @@
         <button id="guardL" class="toggle" data-act="guardL">左：空</button>
         <button id="guardR" class="toggle" data-act="guardR">右：空</button>
       </div>
-      <div class="gs-row">
+      <div class="gs-row" id="stepsRow">
         <label class="gs-label" for="stepsInput">剩餘步數</label>
         <button class="step" data-act="steps-" aria-label="剩餘步數減 1">−</button>
         <input id="stepsInput" type="number" inputmode="numeric" min="0" max="999" placeholder="不填也可以">

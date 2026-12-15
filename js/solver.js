@@ -41,6 +41,8 @@ export const DEFAULT_PARAMS = {
   wHeal: 0,            // 補 1 滴血的價值（缺越多越高）；0 = 不建議
   wGuard: 0,           // 雪靈狐放上守衛處的價值；0 = 不建議
   wHeartKeep: 0,       // 缺血時消耗治療蛋的懲罰（每顆）
+  // 走回最近走過的盤面（例如把剛剛的交換換回來，等於白走兩步）：要比別的走法多這麼多分才建議
+  undoPenalty: 0.3,
   foxCode: DEFAULT_FOX,
 };
 
@@ -443,6 +445,11 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     const free = actionCost(a) === 0;
     return { a, r, free, score: r.gain + (free ? 1 : P.discount) * potential(r.board, r.ctx, P), steps: r.steps, plan: [], depth: 1 };
   });
+  // ctxIn.recent：最近走過的盤面（app 記的，代碼用逗號接起來）。沒合成的交換如果會回到其中一個盤面
+  // （把剛剛的交換換回來、兩組交換輪流換……），等於白走，排名時扣分，避免來回換
+  const recent = new Set(Array.isArray(ctxIn && ctxIn.recent) ? ctxIn.recent : []);
+  const undo = (k) => recent.size > 0 && k.a.type === 'swap' && !k.r.merges.length && recent.has(k.r.board.join(','));
+  const rank = (k) => k.score - (undo(k) ? (Number(P.undoPenalty) || 0) : 0);
   const st = { tt: new Map(), deadline: Infinity, nodes: 0 };
   let reached = 1, lastTook = 0;
   const pack = () => roots
@@ -458,8 +465,9 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       steps: k.steps,      // 這樣走（照預計的路線）預計多賺幾步，越後面打越多折
       depth: k.depth,
       plan: k.plan.map((p) => ({ action: p.a, gain: p.r.gain, extra: p.r.extra, opened: p.r.opened, chain: p.r.chain, merges: p.r.merges })),
+      rank: rank(k),
     }))
-    .sort((x, y) => y.score - x.score);
+    .sort((x, y) => y.rank - x.rank);
   for (let D = 2; D <= maxD; D++) {
     const t = now();
     if (D >= 3) {
@@ -467,7 +475,7 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       if (t - t0 + lastTook * 3 > budget) break;
       st.deadline = t0 + budget;
     }
-    roots.sort((x, y) => y.score - x.score);
+    roots.sort((x, y) => rank(y) - rank(x));
     // 點寶箱（不扣步數）一定深入算：步數快用完時，點開後能走多遠要看得到
     const nb = Math.max(1, +P.rootBeam || 20);
     const deep = D >= 3 ? roots.filter((k, i) => i < nb || k.free) : roots;
