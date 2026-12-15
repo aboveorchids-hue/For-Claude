@@ -1,7 +1,7 @@
 // 從前後兩個穩定盤面推測「剛剛走了哪一步」，以及用實際加的步數推出還沒確認的額外步數規則。
 // 純函式，瀏覽器和 Node 都能跑。
 
-import { N, UNKNOWN, levelOf } from './types.js';
+import { N, levelOf } from './types.js';
 import { listActions, applyAction, actionCost, actionKey, chainKey, chainCount } from './solver.js';
 
 // 額外步數的規則（都是「給幾步」）。特徵向量 x 的每一格對應這裡的一條規則：
@@ -147,16 +147,4 @@ export function ruleFromObservation(x, actual, P, confirmed) {
   const k = open[0], count = x[k], rest = actual - known;
   const value = rest >= 0 && rest % count === 0 && rest / count <= STEP_MAX ? rest / count : null;
   return { kind: 'one', key: STEP_KEYS[k], count, known, rest, value };
-}
-
-// 剛剛那一步之後新掉下來的道具（統計掉落機率用）。只在認得很確定（沒有對不上的格子）時回傳：
-// 照那一步模擬後「不知道」的格子，就是新掉下來的。有對不上的格子多半是新道具又連鎖了，不算。
-export function spawnedCells(prev, next, det, P) {
-  if (!det || det.kind !== 'move' || det.mis) return null;
-  const ctx = detectCtx({});
-  let b = Int8Array.from(prev);
-  for (const st of det.steps) b = applyAction(b, st.action, ctx, P).board;
-  const out = [];
-  for (let i = 0; i < N * N; i++) if (b[i] === UNKNOWN && next[i] >= 0) out.push(next[i]);
-  return out;
 }

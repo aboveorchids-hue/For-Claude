@@ -3,8 +3,7 @@ import {
   typeName, typeShort, typeColor, cellName,
 } from './types.js';
 import { solve, findGroups, actionKey, isChest, chainCount, chestValue, careActions, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
-import { solveWithDrops, spawnDist, SPAWN_TYPES } from './mc.js';
-import { detectMove, ruleFromObservation, predictExtra, spawnedCells, STEP_KEYS, STEP_MAX } from './learn.js';
+import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
   boardFeatureSets, augmentedFeatures, classify, cluster, packFeature, unpackFeature, FEAT_LEN,
@@ -13,8 +12,6 @@ import {
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
-// 連新道具隨機掉落一起模擬的算法（mc.js）：還在跟現在的算法用模擬遊戲比較，比較好才打開
-const DROP_SIM = false;
 const DATA_VER = 4;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數）
 const MAX_SAMPLES_PER_TYPE = 60;
 const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest', 'cascadeBonus'];
@@ -90,7 +87,6 @@ const S = {
   trackedKey: '',        // 已經比對過的盤面
   lastMove: null,        // 剛剛偵測到的行動（見 trackMove）
   confirmed: new Set(DEFAULT_CONFIRMED), // 確認過的額外步數規則（之後固定，不再自動改）
-  spawn: {},             // 畫面上看到新掉下來的道具 {代碼: 個數}（模擬掉落用）
   dark: null,            // 棋盤被蓋住的期間 {since, steps}
   note: null,            // 'newday' | 'check'
   // 讀畫面上的步數
@@ -134,7 +130,6 @@ function load() {
       S.digits = d.digits.map((t) => ({ d: t.d, f: unpackFeature(t.f), h: t.h })).filter((t) => t.f.length === GLYPH_LEN);
     }
     if (Array.isArray(d.confirmed)) S.confirmed = new Set(d.confirmed.filter((k) => STEP_KEYS.includes(k)));
-    if (d.spawn && typeof d.spawn === 'object') S.spawn = Object.fromEntries(Object.entries(d.spawn).filter(([k, v]) => SPAWN_TYPES.includes(Number(k)) && v > 0));
     if (d.settings && ver < 3) migrateRulesV3(ver, Array.isArray(d.stepLog) && d.stepLog.length > 0);
     // v4：價值權重拿掉了（設定頁沒有的參數上面已經恢復成程式的預設值：只看步數）
     if (d.settings && ver < 4) S.migrated.push('建議改成只看「預計多賺幾步」，價值權重拿掉了；補血、放守衛處改成另外提醒');
@@ -183,7 +178,6 @@ function serialize() {
     icons: S.icons,
     refMedian: S.refMedian,
     confirmed: [...S.confirmed],
-    spawn: S.spawn,
     stepRect: S.stepRect,
     digits: S.digits.map((t) => ({ d: t.d, f: packFeature(t.f), h: Math.round(t.h * 1000) / 1000 })),
   });
@@ -451,7 +445,7 @@ function makeWorker() {
 
 function runSolve() {
   if (!S.cur || !S.cur.codes) return;
-  const job = { id: ++jobSeq, board: Array.from(S.cur.codes), ctx: gameCtx(), params: { ...S.settings }, spawn: { ...S.spawn }, drops: DROP_SIM };
+  const job = { id: ++jobSeq, board: Array.from(S.cur.codes), ctx: gameCtx(), params: { ...S.settings } };
   S.results = []; S.altIndex = 0; S.solveInfo = null;
   if (workerOk) {
     // 上一個還沒算完的盤面已經過時：直接停掉重開
@@ -465,9 +459,7 @@ function runSolve() {
     }
   }
   const info = {};
-  S.results = DROP_SIM
-    ? solveWithDrops(job.board, job.ctx, job.params, info, null, { dist: spawnDist(job.spawn) })
-    : solve(job.board, job.ctx, job.params, info);
+  S.results = solve(job.board, job.ctx, job.params, info);
   S.solveInfo = { ...info, final: true };
   S.solving = 0;
   renderAll();
@@ -477,7 +469,7 @@ function onSolved(e) {
   const m = e.data;
   if (!S.solving || m.id !== S.solving) return;
   S.results = m.results;
-  S.solveInfo = { depth: m.depth, ms: m.ms, mcN: m.mcN, final: m.final };
+  S.solveInfo = { depth: m.depth, ms: m.ms, final: m.final };
   if (m.final) S.solving = 0;
   if (S.altIndex >= S.results.length) S.altIndex = 0;
   renderAll();
@@ -508,7 +500,6 @@ function trackMove(codes) {
     if (prev.steps != null) S.prevStable.steps = prev.steps;
     return;
   }
-  countSpawns(prev.codes, codes, det);
   const lm = {
     id: Date.now(), from: prev.codes, toKey: codes.join(','), hint, det, reported: null,
     stepsBefore: prev.steps,           // 上一個盤面時畫面上的步數（讀得到的話）
@@ -518,13 +509,6 @@ function trackMove(codes) {
   S.lastMove = lm;
   S.note = null;
   save();
-}
-
-// 統計新掉下來的道具（模擬掉落用）。都是蛋才算；出現別的多半是新道具又連鎖了
-function countSpawns(prev, next, det) {
-  const sp = spawnedCells(prev, next, det, S.settings);
-  if (!sp || !sp.length || !sp.every((c) => SPAWN_TYPES.includes(c))) return;
-  for (const c of sp) S.spawn[c] = (S.spawn[c] || 0) + 1;
 }
 
 function applyMoveEffects(lm) {
@@ -1091,7 +1075,7 @@ function renderAdvice() {
   const res = S.results;
   const meta = $('adviceMeta');
   const si = S.solveInfo;
-  meta.textContent = si ? `往後看了 ${si.depth} 步` + (si.mcN ? `、模擬掉落 ${si.mcN} 次` : '') + `・${(si.ms / 1000).toFixed(1)} 秒` + (si.final ? '' : '，還在想…') : '';
+  meta.textContent = si ? `往後看了 ${si.depth} 步・${(si.ms / 1000).toFixed(1)} 秒` + (si.final ? '' : '，還在想更深…') : '';
   if (!res.length && S.solving) {
     card.classList.add('idle');
     $('adviceTitle').textContent = '計算中…';
@@ -1114,24 +1098,19 @@ function renderAdvice() {
   $('adviceDetail').textContent = detailText(r);
   const keepChest = r.action.type !== 'chest' && S.cur.codes.some(isChest)
     ? '盤面上的寶箱先留著湊 3 個合成（比較划算），快沒步數時會提醒你點開。' : '';
-  const head = r.ev != null
-    ? `模擬新道具隨機掉落 ${r.evN} 次：這樣走平均多賺 ${fmtSteps(r.ev)}（往後 10 步內）。`
-    : `這條路線預計多賺 ${fmtSteps(r.steps)}。`;
-  $('advicePlan').textContent = head + (r.plan.length
+  $('advicePlan').textContent = `這條路線預計多賺 ${fmtSteps(r.steps)}。` + (r.plan.length
     ? `之後：${r.plan.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}）` : '')).join(' → ')}。有新道具掉下來後會重新計算。`
     : '') + keepChest;
   const list = $('altList');
   list.innerHTML = '';
-  // 有模擬過的就只列模擬過的（同一種算法比較）
-  const shown = res[0] && res[0].ev != null ? res.filter((x) => x.ev != null) : res;
-  shown.slice(0, 5).forEach((x, i) => {
+  res.slice(0, 5).forEach((x, i) => {
     const li = document.createElement('li');
     if (i === S.altIndex) li.classList.add('active');
     const t = document.createElement('span');
     t.textContent = `${i + 1}. ${shortAction(x.action)} · ${detailText(x) || '—'}`;
     const sc = document.createElement('span');
     sc.className = 'alt-score';
-    sc.textContent = fmtSteps(x.ev ?? x.steps);
+    sc.textContent = fmtSteps(x.steps);
     li.append(t, sc);
     li.addEventListener('click', () => { S.altIndex = i; renderAdvice(); renderBoard(); });
     list.appendChild(li);
@@ -1782,10 +1761,6 @@ function renderSettings() {
   $('digitInfo').textContent = ds.length
     ? `已學會畫面上的數字：${ds.join(' ')}（共 ${S.digits.length} 筆樣本）。`
     : '還沒學過畫面上的數字；第一次讀步數時會請你教一次。';
-  const seen = Object.values(S.spawn).reduce((a, b) => a + b, 0);
-  $('spawnInfo').hidden = !DROP_SIM;
-  $('spawnInfo').textContent = '模擬新道具掉落用的機率：' + spawnDist(S.spawn).map(([c, p]) => `${typeName(c)} ${Math.round(p * 100)}%`).join('、') +
-    (seen ? `（從畫面上看過 ${seen} 個新道具，越多越準）` : '（還沒看過新道具，先當作每種一樣多）');
   const open = STEP_KEYS.filter((k) => !S.confirmed.has(k));
   $('stepLogInfo').textContent = open.length
     ? `額外步數還沒確認的規則：${open.map((k) => STEP_LABELS[k]).join('、')}。第一次遇到時會在「上一步」卡片問你一次，確認後就固定；運氣好掉下來又連鎖多給的步數不會改到設定。`
@@ -1839,7 +1814,7 @@ function bind() {
   });
   $('clearSamples').addEventListener('click', () => {
     if (!confirm('確定要清除所有學過的道具樣本嗎？')) return;
-    S.samples = []; S.icons = {}; S.refMedian = null; S.spawn = {}; save(); renderSettings();
+    S.samples = []; S.icons = {}; S.refMedian = null; save(); renderSettings();
   });
   $('clearDigits').addEventListener('click', () => {
     if (!confirm('確定要清除學過的步數數字嗎？之後會重新請你教。')) return;
