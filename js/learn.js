@@ -2,11 +2,32 @@
 // 純函式，瀏覽器和 Node 都能跑。
 
 import { N, levelOf } from './types.js';
-import { listActions, applyAction, actionCost, actionKey } from './solver.js';
+import { listActions, applyAction, actionCost, actionKey, chainKey, chainCount } from './solver.js';
 
 // 會學習的參數（都是「給幾步」）。特徵向量 x 的每一格對應這裡的一個參數：
 // 額外步數 ≈ Σ x[k] × 參數[k]
-export const STEP_KEYS = ['ex0', 'ex1', 'ex2', 'ex3', 'cascadeBonus', 'chest1', 'chest2', 'chest3', 'chest4'];
+// chainK：一次行動連鎖 K 次（自己那次算第 1 次，之後每輪掉落又合成 +1；chain6 = 6 次以上），這一次給的步數
+export const STEP_KEYS = [
+  'ex0', 'ex1', 'ex2', 'ex3',
+  'chain2', 'chain3', 'chain4', 'chain5', 'chain6',
+  'chest1', 'chest2', 'chest3', 'chest4',
+];
+const KI = Object.fromEntries(STEP_KEYS.map((k, i) => [k, i]));
+export const STEP_MAX = 999;
+
+// 舊版（v1）的特徵：[ex0..ex3, 連鎖合成的組數, chest1..4]。連鎖 c 組多半是掉落後合成 c 輪，換成「連鎖 c+1 次」
+const OLD_KEYS_V1 = ['ex0', 'ex1', 'ex2', 'ex3', 'cascadeBonus', 'chest1', 'chest2', 'chest3', 'chest4'];
+export function migrateX(x) {
+  if (!Array.isArray(x)) return null;
+  if (x.length === STEP_KEYS.length) return x;
+  if (x.length !== OLD_KEYS_V1.length) return null;
+  const nx = new Array(STEP_KEYS.length).fill(0);
+  for (let k = 0; k < OLD_KEYS_V1.length; k++) {
+    const key = OLD_KEYS_V1[k];
+    if (key === 'cascadeBonus') { if (x[k] > 0) nx[KI[chainKey(x[k] + 1)]] += 1; } else nx[KI[key]] = x[k];
+  }
+  return nx;
+}
 
 const SINGLE_TOL = 2;   // 單一步：最多容許幾格對不上（辨識誤差）
 const PAIR_TOL = 1;     // 兩步連著做：要求更嚴格，避免亂湊
@@ -31,12 +52,13 @@ function compare(pred, next) {
 export function stepFeatures(steps) {
   const x = new Array(STEP_KEYS.length).fill(0);
   for (const s of steps) {
-    if (s.action.type === 'chest' && s.chestLevel >= 1) x[4 + s.chestLevel] += 1;
+    if (s.action.type === 'chest' && s.chestLevel >= 1) x[KI['chest' + s.chestLevel]] += 1;
     for (const m of s.merges) {
       const L = levelOf(m.code);
       if (L >= 0 && L <= 3) x[L] += Math.max(0, m.n - 3);
-      if (m.wave > 0) x[4] += 1;
     }
+    const k = chainCount(s.merges);
+    if (k >= 2) x[KI[chainKey(k)]] += 1;
   }
   return x;
 }
@@ -142,7 +164,7 @@ export function fitStepParams(log, prior, lambda = 0.3) {
   }
   const theta = solveLinear(A, b);
   const out = {};
-  idx.forEach((k, i) => { out[STEP_KEYS[k]] = Math.min(50, Math.max(0, Math.round(theta[i]))); });
+  idx.forEach((k, i) => { out[STEP_KEYS[k]] = Math.min(STEP_MAX, Math.max(0, Math.round(theta[i]))); });
   return out;
 }
 

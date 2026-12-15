@@ -2,8 +2,8 @@ import {
   N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES,
   typeName, typeShort, typeColor, cellName,
 } from './types.js';
-import { solve, findGroups, actionKey, DEFAULT_PARAMS } from './solver.js';
-import { detectMove, fitStepParams, STEP_KEYS } from './learn.js';
+import { solve, findGroups, actionKey, isChest, chainCount, DEFAULT_PARAMS } from './solver.js';
+import { detectMove, fitStepParams, predictExtra, migrateX, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
   boardFeatureSets, augmentedFeatures, classify, cluster, packFeature, unpackFeature, FEAT_LEN,
@@ -12,11 +12,12 @@ import {
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
+const DATA_VER = 2;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數學習）
 const MAX_SAMPLES_PER_TYPE = 60;
 const MAX_STEP_LOG = 300;
-const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest'];
+const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest', 'cascadeBonus'];
 const MAX_DIGIT_SAMPLES = 12;          // 每個數字最多留幾筆字型樣本
-const CONFIRMED_STEP_KEYS = new Set(['ex1', 'chest1']); // 錄影和使用者已確認的步數規則
+const CONFIRMED_STEP_KEYS = new Set(['ex1', 'chain3', 'chest1']); // 錄影和使用者已確認的步數規則
 const BOARD_MARGIN = 20; // 棋盤圖左邊、上面留給座標文字的寬度（CSS px）
 
 const DEFAULT_SETTINGS = {
@@ -31,7 +32,8 @@ const DEFAULT_SETTINGS = {
 
 const SETTING_DEFS = [
   { section: '搜尋' },
-  { key: 'depth', label: '往後看幾步', min: 1, max: 4, step: 1, desc: '越多越周到，但越慢；3 通常就夠了' },
+  { key: 'depth', label: '最多往後看幾步', min: 1, max: 8, step: 1, desc: '一層一層加深，想到下面的時間上限就停；實際看了幾步會寫在建議下面' },
+  { key: 'timeMs', label: '每次最多想多久（毫秒）', min: 200, max: 10000, step: 100, desc: '越久看得越深；1500 大約可以看 6 步' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { section: '剩餘步數' },
   { key: 'readSteps', label: '讀遊戲畫面左上角的步數', type: 'bool', desc: '步數框的位置在「校正棋盤」調整' },
@@ -41,15 +43,20 @@ const SETTING_DEFS = [
   { key: 'ex1', label: '合成 Lv1 每多 1 個給的步數', min: 0, max: 20, step: 1, desc: '錄影實測是 3（4 個葉芽 +3、5 個火團 +6）' },
   { key: 'ex2', label: '合成 Lv2 每多 1 個給的步數', min: 0, max: 20, step: 1 },
   { key: 'ex3', label: '合成 Lv3 每多 1 個給的步數', min: 0, max: 20, step: 1 },
-  { key: 'cascadeBonus', label: '每次連鎖給的步數', min: 0, max: 10, step: 1, desc: '還沒確認，預設 1' },
-  { key: 'chest1', label: '點開寶箱 Lv1 給的步數', min: 0, max: 30, step: 1, desc: '點寶箱不扣步數；金元寶合成寶箱本身不給步數' },
-  { key: 'chest2', label: '點開寶箱 Lv2 給的步數', min: 0, max: 30, step: 1, desc: 'Lv2 以上還不知道，先估「等級 × 2」' },
-  { key: 'chest3', label: '點開寶箱 Lv3 給的步數', min: 0, max: 30, step: 1 },
-  { key: 'chest4', label: '點開寶箱 Lv4 給的步數', min: 0, max: 30, step: 1 },
+  { key: 'chain2', label: '連鎖 2 次給的步數', min: 0, max: 20, step: 1, desc: '自己交換合成那次算第 1 次，之後每掉落一次又合成再 +1（同一輪同時合成好幾組算 1 次）。1 次不給' },
+  { key: 'chain3', label: '連鎖 3 次給的步數', min: 0, max: 20, step: 1, desc: '你確認過是 +1' },
+  { key: 'chain4', label: '連鎖 4 次給的步數', min: 0, max: 20, step: 1 },
+  { key: 'chain5', label: '連鎖 5 次給的步數', min: 0, max: 20, step: 1 },
+  { key: 'chain6', label: '連鎖 6 次以上給的步數', min: 0, max: 30, step: 1 },
+  { key: 'chest1', label: '點開寶箱 Lv1 給的步數', min: 0, max: STEP_MAX, step: 1, desc: '點寶箱不扣步數；金元寶合成寶箱本身不給步數' },
+  { key: 'chest2', label: '點開寶箱 Lv2 給的步數', min: 0, max: STEP_MAX, step: 1 },
+  { key: 'chest3', label: '點開寶箱 Lv3 給的步數', min: 0, max: STEP_MAX, step: 1 },
+  { key: 'chest4', label: '點開寶箱 Lv4 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { section: '價值權重' },
   { key: 'wMerge', label: '合成出 Lv1 的價值', min: 0, max: 200, step: 1 },
   { key: 'wGrowth', label: '每高一級的倍數', min: 1, max: 5, step: 0.1 },
   { key: 'wStep', label: '1 步的價值', min: 0, max: 100, step: 1 },
+  { key: 'chestMerge', label: '寶箱留著合成的把握', min: 0, max: 1, step: 0.05, desc: '3 個寶箱合成高一級比各自點開划算（例如 3 個 Lv2 共 30 步，合成 Lv3 給 50 步）。1 = 一定湊得到；0 = 只算點開給的步數。越高越會建議留著寶箱，快沒步數時才點' },
   { key: 'wHeal', label: '補 1 滴血的價值', min: 0, max: 300, step: 1 },
   { key: 'wGuard', label: '雪靈狐放上守衛處的價值', min: 0, max: 300, step: 1 },
   { key: 'wHeartKeep', label: '缺血時保留治療蛋（每顆）', min: 0, max: 200, step: 1 },
@@ -63,7 +70,8 @@ const SETTING_DEFS = [
 
 const STEP_LABELS = {
   ex0: '合成蛋每多 1 個', ex1: '合成 Lv1 每多 1 個', ex2: '合成 Lv2 每多 1 個', ex3: '合成 Lv3 每多 1 個',
-  cascadeBonus: '每次連鎖', chest1: '寶箱 Lv1', chest2: '寶箱 Lv2', chest3: '寶箱 Lv3', chest4: '寶箱 Lv4',
+  chain2: '連鎖 2 次', chain3: '連鎖 3 次', chain4: '連鎖 4 次', chain5: '連鎖 5 次', chain6: '連鎖 6 次以上',
+  chest1: '寶箱 Lv1', chest2: '寶箱 Lv2', chest3: '寶箱 Lv3', chest4: '寶箱 Lv4',
 };
 
 // ---------- 狀態 ----------
@@ -96,6 +104,11 @@ const S = {
   ocr: { key: '', sig: '', n: 0, rd: null },  // 最近一次讀到的結果和連續相同的次數
   ask: null,             // 正在問使用者畫面上的步數 {key, kind, glyphs, sugg, R, img}
   learnMsg: '',
+  nightSeen: false,      // 步數用完後看過棋盤變暗（過了一晚）
+  migrated: [],          // 載入舊版資料時自動修正的項目（顯示一次）
+  // 計算建議（在背景執行緒）
+  solving: 0,            // 正在算的工作編號（0 = 沒有）
+  solveInfo: null,       // {depth, ms, final}
 };
 
 const frame = document.createElement('canvas');
@@ -107,8 +120,13 @@ function load() {
   try {
     const d = JSON.parse(localStorage.getItem(STORE) || '{}');
     if (d.rect) S.rect = d.rect;
+    const ver = d.ver || 1;
     if (d.settings) S.settings = { ...DEFAULT_SETTINGS, ...d.settings };
+    if (d.settings && ver < 2) migrateSettingsV2(S.settings);
     for (const k of OBSOLETE_SETTINGS) delete S.settings[k];
+    // 設定頁沒有的內部參數（例如每層展開幾個）一律用程式的預設值
+    const editable = new Set(SETTING_DEFS.map((x) => x.key).filter(Boolean));
+    for (const k of Object.keys(DEFAULT_SETTINGS)) if (!editable.has(k)) S.settings[k] = DEFAULT_SETTINGS[k];
     if (d.game) S.game = { ...S.game, ...d.game };
     if (Array.isArray(d.samples)) {
       S.samples = d.samples
@@ -122,16 +140,41 @@ function load() {
       S.digits = d.digits.map((t) => ({ d: t.d, f: unpackFeature(t.f), h: t.h })).filter((t) => t.f.length === GLYPH_LEN);
     }
     if (Array.isArray(d.stepLog)) {
-      S.stepLog = d.stepLog.filter((o) => Array.isArray(o.x) && o.x.length === STEP_KEYS.length && Number.isFinite(o.y));
+      S.stepLog = d.stepLog
+        .map((o) => ({ ...o, x: migrateX(o.x) }))
+        .filter((o) => o.x && Number.isFinite(o.y));
+      if (ver < 2) {
+        // v1 在天亮時會把「刷新的步數」記成昨天最後一步多給的步數（例如 +5），這些紀錄去掉
+        const ds = Math.round(Number(S.settings.dawnSteps)) || 5;
+        const before = S.stepLog.length;
+        S.stepLog = S.stepLog.filter((o) => !(o.y === ds && predictExtra(o.x, S.settings) <= 1));
+        const dropped = before - S.stepLog.length;
+        if (dropped) S.migrated.push(`清掉 ${dropped} 筆天亮時記錯的步數紀錄`);
+        if (S.stepLog.length) relearn();
+      }
     }
   } catch (e) {
     console.warn('讀取儲存資料失敗', e);
   }
 }
 
+// v1 → v2：寶箱 Lv2–4 的上限原本是 30（填 50、250 會被截成 30）；往後看幾步的上限原本是 4
+// 舊版的預設值（v1 的 4、6、8 是猜的）或被截成 30 的值，改成新的預設值
+function migrateSettingsV2(st) {
+  const fixed = [];
+  const OLD = { chest2: 4, chest3: 6, chest4: 8 };
+  for (const [k, old] of Object.entries(OLD)) {
+    const nv = DEFAULT_PARAMS[k];
+    if (st[k] === old || (st[k] >= 30 && st[k] < nv)) { st[k] = nv; fixed.push(`${STEP_LABELS[k]} → ${nv} 步`); }
+  }
+  if (st.depth === 3 || st.depth === 4) { st.depth = DEFAULT_PARAMS.depth; fixed.push(`最多往後看 ${st.depth} 步`); }
+  if (fixed.length) S.migrated.push(fixed.join('、'));
+}
+
 function serialize() {
   return JSON.stringify({
     v: 1,
+    ver: DATA_VER,
     rect: S.rect,
     settings: S.settings,
     game: S.game,
@@ -338,9 +381,11 @@ function scanOnce(force) {
     const lc = lightingChange(med, S.refMedian);
     if (lc.ratio < 0.8 || lc.ratio > 1.25 || lc.shift > 0.06) {
       if (!S.dark) S.dark = { since: Date.now(), steps: S.game.stepsLeft };
+      // 步數快用完時變暗，多半是天黑了（白天跳出對話框不算）
+      if (S.game.stepsLeft == null || S.game.stepsLeft <= 1) S.nightSeen = true;
       S.lastKey = '';
       S.cur = { ...snap, feats: null, cls: null, codes: null, dark: true };
-      S.results = [];
+      S.results = []; S.solving = 0; S.solveInfo = null;
       renderAll();
       setStatus('棋盤變暗或被蓋住（夜晚／對話框），白天會自動繼續', 'warn');
       return;
@@ -350,7 +395,7 @@ function scanOnce(force) {
   const feats = boardFeatureSets(snap.img, snap.ox, snap.oy, snap.rect, 0.07, gainsFromMedian(med));
   if (!S.samples.length) {
     S.cur = { ...snap, feats, cls: null, codes: null };
-    S.results = [];
+    S.results = []; S.solving = 0; S.solveInfo = null;
     renderAll();
     setStatus('請先標記道具', 'warn');
     return;
@@ -362,7 +407,7 @@ function scanOnce(force) {
   const unknownN = codes.filter((c) => c === UNKNOWN).length;
   if (unknownN > 12) {
     S.cur = { ...snap, feats, cls, codes };
-    S.results = [];
+    S.results = []; S.solving = 0; S.solveInfo = null;
     renderAll();
     setStatus('看不到白天的棋盤（夜晚、對話框，或沒對齊？）', 'warn');
     return;
@@ -381,12 +426,56 @@ function scanOnce(force) {
   setStatus(unknownN ? `已辨識（${unknownN} 格看不清楚）` : '已辨識，畫面穩定', unknownN ? 'warn' : 'ok');
 }
 
+// 建議在背景執行緒（solve-worker.js）計算；瀏覽器不支援時直接算（畫面會停一下）
+let worker = null;
+let workerOk = typeof Worker !== 'undefined';
+let jobSeq = 0;
+
+function makeWorker() {
+  try {
+    const w = new Worker(new URL('./solve-worker.js', import.meta.url), { type: 'module' });
+    w.onmessage = onSolved;
+    w.onerror = (e) => {
+      console.warn('背景計算失敗，改成直接計算', e);
+      workerOk = false; worker = null;
+      if (S.solving) { S.solving = 0; runSolve(); }
+    };
+    return w;
+  } catch (e) {
+    workerOk = false;
+    return null;
+  }
+}
+
 function runSolve() {
   if (!S.cur || !S.cur.codes) return;
-  const t0 = performance.now();
-  S.results = solve(S.cur.codes, gameCtx(), S.settings);
-  S.altIndex = 0;
-  S.solveMs = performance.now() - t0;
+  const job = { id: ++jobSeq, board: Array.from(S.cur.codes), ctx: gameCtx(), params: { ...S.settings } };
+  S.results = []; S.altIndex = 0; S.solveInfo = null;
+  if (workerOk) {
+    // 上一個還沒算完的盤面已經過時：直接停掉重開
+    if (S.solving && worker) { worker.terminate(); worker = null; }
+    if (!worker) worker = makeWorker();
+    if (worker) {
+      S.solving = job.id;
+      worker.postMessage(job);
+      renderAll();
+      return;
+    }
+  }
+  const info = {};
+  S.results = solve(job.board, job.ctx, job.params, info);
+  S.solveInfo = { ...info, final: true };
+  S.solving = 0;
+  renderAll();
+}
+
+function onSolved(e) {
+  const m = e.data;
+  if (!S.solving || m.id !== S.solving) return;
+  S.results = m.results;
+  S.solveInfo = { depth: m.depth, ms: m.ms, final: m.final };
+  if (m.final) S.solving = 0;
+  if (S.altIndex >= S.results.length) S.altIndex = 0;
   renderAll();
 }
 
@@ -552,6 +641,7 @@ function afterDark() {
     S.prevStable = null; S.trackedKey = '';
     S.lastMove = null;
     S.note = 'newday';
+    S.nightSeen = false;
     save();
   } else if (Date.now() - d.since > 20000 && S.game.stepsLeft != null) {
     S.note = 'check';
@@ -600,6 +690,7 @@ function stepReading(key, force) {
   if (!rd.usable || o.n < (force ? 1 : 2)) return;
   if (rd.value == null) { setAsk(rd, key, 'unknown'); return; }
   const E = S.game.stepsLeft, R = rd.value;
+  if (isDawnReading(R)) { newDay(R, key, rd); return; }
   if (E == null || R === E) { acceptSteps(R, key, rd); return; }
   if (!force && o.n < 3) return;
   const lm = S.lastMove && S.lastMove.toKey === key ? S.lastMove : null;
@@ -608,8 +699,29 @@ function stepReading(key, force) {
   else acceptSteps(R, key, rd);
 }
 
-function setAsk(rd, key, kind, opts = []) {
+// 照推算步數已經用完，畫面上卻又有步數：過了一晚，天亮刷新了（不是上一步多給的）
+function isDawnReading(R) {
   const E = S.game.stepsLeft;
+  return E != null && E <= 0 && R > 0 && (S.nightSeen || R === Math.round(Number(S.settings.dawnSteps)));
+}
+
+// 天亮：步數以畫面為準；昨天最後一步多給了幾步已經看不到，不拿來學
+function newDay(R, key, rd) {
+  const g = S.game;
+  if (S.ask && S.ask.key === key) S.ask = null;
+  g.stepsLeft = R;
+  if (rd) addDigitSamples(rd.glyphs, R, 0.01);
+  S.lastMove = null;
+  if (S.prevStable && S.prevStable.key === key) S.prevStable.steps = R;
+  S.note = 'newday';
+  S.nightSeen = false;
+  S.learnMsg = '';
+  save();
+}
+
+function setAsk(rd, key, kind, opts = []) {
+  let E = S.game.stepsLeft;
+  if (E != null && E <= 0) E = Math.round(Number(S.settings.dawnSteps)) || E; // 步數用完了：多半是天亮的步數
   const sugg = [...opts];
   if (kind === 'unknown' && E != null && String(E).length === rd.glyphs.length) sugg.push(E);
   S.ask = { key, kind, glyphs: rd.glyphs, sugg: [...new Set(sugg)], R: rd.value, E, img: rd.img };
@@ -622,6 +734,7 @@ function acceptSteps(R, key, rd) {
   if (S.ask && S.ask.key === key) S.ask = null;
   if (rd && R === g.stepsLeft && addDigitSamples(rd.glyphs, R, 0.01)) dirty = true; // 兩邊都對得上：多學一筆字型
   if (g.stepsLeft !== R) { g.stepsLeft = R; dirty = true; }
+  if (R > 0) S.nightSeen = false;
   const lm = S.lastMove && S.lastMove.toKey === key ? S.lastMove : null;
   if (lm && lm.applied != null) { lm.applied = null; if (lm.effects) lm.effects.steps = 0; } // 剩餘步數以畫面為準
   if (S.prevStable && S.prevStable.key === key && S.prevStable.steps !== R) { S.prevStable.steps = R; }
@@ -660,7 +773,7 @@ function answerAsk(v) {
   const n = addDigitSamples(a.glyphs, v, 0);
   S.ask = null;
   S.learnMsg = '';
-  acceptSteps(v, a.key, null);
+  if (isDawnReading(v)) newDay(v, a.key, null); else acceptSteps(v, a.key, null);
   save();
   S.solvedKey = '';
   if (S.cur && S.cur.codes) runSolve(); else renderAll();
@@ -703,12 +816,17 @@ function describeMerges(ms) {
 
 function detailText(r) {
   const parts = [];
-  if (r.action.type === 'chest') parts.push(`寶箱 +${r.opened} 步，不扣步數`);
+  if (r.action.type === 'chest') {
+    parts.push(`寶箱 +${r.opened} 步，不扣步數`);
+    if (S.game.stepsLeft != null && S.game.stepsLeft <= 1) parts.push('步數歸零就天黑，先點開才能繼續走');
+  }
   if (r.merges.length) parts.push((r.action.type === 'swap' ? '合成 ' : '掉下來後合成 ') + describeMerges(r.merges));
   else if (r.action.type === 'swap') {
     const next = r.plan.find((p) => p.merges.length);
     parts.push(next ? '這步先排位置，之後才合成' : '這步不會立即合成');
   }
+  const k = chainCount(r.merges);
+  if (k >= 2) parts.push(`連鎖 ${k} 次`);
   if (r.action.type === 'heal') parts.push('血量 +1');
   const mergeExtra = r.extra - (r.opened || 0);
   if (mergeExtra > 0) parts.push(`額外 +${mergeExtra} 步`);
@@ -861,11 +979,23 @@ function renderAdvice() {
     $('adviceTitle').textContent = '現在看不到白天的棋盤';
     $('adviceDetail').textContent = '可能是夜晚（靈獸防守中）或被對話框蓋住。白天一開始就會自動顯示建議。';
     $('advicePlan').textContent = '';
+    $('adviceMeta').textContent = '';
     return;
   }
   if (!has) { card.hidden = true; alt.hidden = true; return; }
   card.hidden = false;
   const res = S.results;
+  const meta = $('adviceMeta');
+  const si = S.solveInfo;
+  meta.textContent = si ? `往後看了 ${si.depth} 步・${(si.ms / 1000).toFixed(1)} 秒` + (si.final ? '' : '，還在想更深…') : '';
+  if (!res.length && S.solving) {
+    card.classList.add('idle');
+    $('adviceTitle').textContent = '計算中…';
+    $('adviceDetail').textContent = '';
+    $('advicePlan').textContent = '';
+    alt.hidden = true;
+    return;
+  }
   if (!res.length) {
     card.classList.add('idle');
     $('adviceTitle').textContent = '目前沒有建議';
@@ -878,9 +1008,11 @@ function renderAdvice() {
   const r = res[S.altIndex] || res[0];
   $('adviceTitle').textContent = (S.altIndex ? `第 ${S.altIndex + 1} 選擇：` : '') + describeAction(r.action);
   $('adviceDetail').textContent = detailText(r);
-  $('advicePlan').textContent = r.plan.length
+  const keepChest = r.action.type !== 'chest' && S.cur.codes.some(isChest)
+    ? '盤面上的寶箱先留著湊 3 個合成（比較划算），快沒步數時會提醒你點開。' : '';
+  $('advicePlan').textContent = (r.plan.length
     ? `之後預計：${r.plan.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}）` : '')).join(' → ')}。有新道具掉下來後會重新計算。`
-    : '';
+    : '') + keepChest;
   const list = $('altList');
   list.innerHTML = '';
   res.slice(0, 5).forEach((x, i) => {
@@ -1503,7 +1635,11 @@ function renderSettings() {
       input.value = S.settings[d.key];
       input.addEventListener('change', () => {
         const v = Number(input.value);
-        if (Number.isFinite(v)) { S.settings[d.key] = Math.min(d.max, Math.max(d.min, v)); settingsChanged(); }
+        if (!Number.isFinite(v)) { input.value = S.settings[d.key]; return; }
+        const c = Math.min(d.max, Math.max(d.min, v));
+        S.settings[d.key] = c;
+        if (c !== v) { input.value = c; setStatus(`「${d.label}」只能填 ${d.min}～${d.max}，已改成 ${c}`, 'warn'); }
+        settingsChanged();
       });
     }
     input.id = id;
@@ -1690,7 +1826,11 @@ function bind() {
 load();
 bind();
 renderGame();
-if (S.rect && S.samples.length) setStatus('按「分享螢幕」開始');
+if (S.migrated.length) {
+  save();
+  setStatus(`已更新：${S.migrated.join('；')}`, 'ok');
+} else if (S.rect && S.samples.length) setStatus('按「分享螢幕」開始');
 
-// 測試和除錯用
-window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk };
+// 測試和除錯用：idle() 等建議算完
+const idle = () => new Promise((res) => { const w = () => (S.solving ? setTimeout(w, 20) : res()); w(); });
+window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, idle };
