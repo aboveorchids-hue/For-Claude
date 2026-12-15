@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1f6f5c">
+<title>三消合成助手</title>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>三消合成助手</h1>
+  <span id="status" class="status">尚未開始</span>
+</header>
+
+<nav class="toolbar" aria-label="主要功能">
+  <button id="btnShare" class="primary">分享螢幕</button>
+  <button id="btnImage">用截圖</button>
+  <input type="file" id="fileInput" accept="image/*" hidden>
+  <button id="btnCalibrate">校正棋盤</button>
+  <button id="btnTeach">標記道具</button>
+  <button id="btnSettings" aria-label="設定">設定</button>
+</nav>
+
+<main>
+  <!-- 主畫面：建議 -->
+  <section id="viewMain" class="view">
+    <div id="onboarding" class="card onboarding">
+      <h2>開始使用</h2>
+      <ol>
+        <li>把遊戲和這個網頁並排（分割畫面或幕前調度），按<b>分享螢幕</b>。也可以按<b>用截圖</b>，選一張遊戲截圖。</li>
+        <li>第一次會請你<b>校正棋盤</b>：把框線對齊 6×6 的格子。</li>
+        <li>接著<b>標記道具</b>：長得一樣的格子會分成一組，每組選一次是什麼就好。</li>
+        <li>之後畫面一停下來，這裡就會顯示最好的下一步。認錯的格子直接點它改正。</li>
+      </ol>
+    </div>
+
+    <div id="adviceCard" class="card advice" hidden>
+      <div class="advice-main">
+        <div id="adviceTitle" class="advice-title"></div>
+        <div id="adviceDetail" class="advice-detail"></div>
+        <div id="advicePlan" class="advice-plan"></div>
+      </div>
+    </div>
+
+    <div id="boardWrap" class="board-wrap" hidden>
+      <canvas id="boardCanvas" class="board-canvas" aria-label="棋盤，點格子可以改正辨識結果"></canvas>
+      <div class="board-hint">點格子可以改正辨識結果 · 黃圈表示不太確定</div>
+    </div>
+
+    <div id="altCard" class="card alts" hidden>
+      <h3>其他選擇</h3>
+      <ol id="altList"></ol>
+    </div>
+
+    <div class="card gamestate">
+      <div class="gs-row">
+        <span class="gs-label">血量</span>
+        <button class="step" data-act="hp-">−</button>
+        <span id="hpText" class="gs-value">5 / 5</span>
+        <button class="step" data-act="hp+">＋</button>
+        <span class="gs-sub">上限</span>
+        <button class="step" data-act="max-">−</button>
+        <button class="step" data-act="max+">＋</button>
+      </div>
+      <div class="gs-row">
+        <span class="gs-label">守衛處</span>
+        <button id="guardL" class="toggle" data-act="guardL">左：空</button>
+        <button id="guardR" class="toggle" data-act="guardR">右：空</button>
+      </div>
+      <div class="gs-row">
+        <label class="gs-label" for="stepsInput">剩餘步數</label>
+        <input id="stepsInput" type="number" inputmode="numeric" min="0" max="99" placeholder="不填也可以">
+      </div>
+    </div>
+  </section>
+
+  <!-- 校正棋盤 -->
+  <section id="viewCalib" class="view" hidden>
+    <div class="card">
+      <h2>校正棋盤</h2>
+      <p class="hint">拖曳兩個圓點，讓綠色格線剛好對齊 6×6 棋盤：左上圓點放在第一格的左上角，右下圓點放在最後一格的右下角。點畫面任何地方，會把最近的圓點移過去。</p>
+      <div class="calib-wrap"><canvas id="calibCanvas" class="calib-canvas"></canvas></div>
+      <div class="row wrap">
+        <button id="calibZoom">放大到棋盤</button>
+        <button id="calibRefresh">重新抓畫面</button>
+        <span class="spacer"></span>
+        <span class="nudge-label">微調</span>
+        <select id="nudgeWhich" aria-label="要微調的圓點">
+          <option value="tl">左上</option>
+          <option value="br">右下</option>
+        </select>
+        <button class="nudge" data-dx="-1" data-dy="0" aria-label="左移">←</button>
+        <button class="nudge" data-dx="0" data-dy="-1" aria-label="上移">↑</button>
+        <button class="nudge" data-dx="0" data-dy="1" aria-label="下移">↓</button>
+        <button class="nudge" data-dx="1" data-dy="0" aria-label="右移">→</button>
+      </div>
+      <div class="row">
+        <button id="calibCancel">取消</button>
+        <span class="spacer"></span>
+        <button id="calibDone" class="primary">完成</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 標記道具 -->
+  <section id="viewTeach" class="view" hidden>
+    <div class="card">
+      <h2>標記道具</h2>
+      <p class="hint">長得一樣的格子放在同一組。每組按「選種類」選一次。如果某一組混了不同的東西，點那個小圖把它移到新的一組。已經學過的種類會自動帶入，確認無誤就好。</p>
+      <div class="row">
+        <label for="clusterSlider">分組寬鬆度</label>
+        <input id="clusterSlider" type="range" min="0.03" max="0.2" step="0.005" value="0.095">
+        <span id="clusterCount" class="muted"></span>
+      </div>
+      <div id="clusterList" class="cluster-list"></div>
+      <div class="row">
+        <button id="teachCancel">取消</button>
+        <span class="spacer"></span>
+        <button id="teachSave" class="primary">儲存標記</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 設定 -->
+  <section id="viewSettings" class="view" hidden>
+    <div class="card">
+      <h2>設定</h2>
+      <div id="settingsForm" class="settings-form"></div>
+      <h3>學習資料</h3>
+      <p class="hint" id="sampleInfo"></p>
+      <div class="row wrap">
+        <button id="exportData">匯出</button>
+        <button id="importData">匯入</button>
+        <button id="clearSamples" class="danger">清除學習資料</button>
+        <button id="resetSettings">設定恢復預設</button>
+      </div>
+      <textarea id="dataBox" class="data-box" hidden placeholder="把匯出的文字貼在這裡，再按一次「匯入」"></textarea>
+      <div class="row">
+        <span class="spacer"></span>
+        <button id="settingsDone" class="primary">完成</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="palette" class="palette">
+  <form method="dialog">
+    <h3 id="paletteTitle">這是什麼？</h3>
+    <div id="paletteGrid" class="palette-grid"></div>
+    <div class="row">
+      <button value="other" class="other-btn">其他（不會合成）</button>
+      <span class="spacer"></span>
+      <button value="cancel">取消</button>
+    </div>
+  </form>
+</dialog>
+
+<video id="video" class="hidden-video" playsinline muted autoplay></video>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
