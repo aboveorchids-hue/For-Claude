@@ -200,6 +200,11 @@ select {
   border: 1px solid var(--line); background: var(--bg); color: var(--ink);
 }
 .settings-form .section { grid-column: 1 / -1; font-weight: 700; margin-top: 8px; }
+.settings-form .rule-tag {
+  display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 999px; font-size: 11px;
+  border: 1px solid var(--warn); color: var(--muted); vertical-align: 1px;
+}
+.settings-form .rule-tag.ok { border-color: var(--accent); color: var(--accent); }
 .data-box {
   width: 100%; min-height: 120px; margin-top: 8px; font: 12px ui-monospace, Menlo, monospace;
   border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); padding: 8px;

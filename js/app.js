@@ -2,8 +2,8 @@ import {
   N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES,
   typeName, typeShort, typeColor, cellName,
 } from './types.js';
-import { solve, findGroups, actionKey, isChest, chainCount, DEFAULT_PARAMS } from './solver.js';
-import { detectMove, fitStepParams, predictExtra, migrateX, STEP_KEYS, STEP_MAX } from './learn.js';
+import { solve, findGroups, actionKey, isChest, chainCount, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
+import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
   boardFeatureSets, augmentedFeatures, classify, cluster, packFeature, unpackFeature, FEAT_LEN,
@@ -12,12 +12,12 @@ import {
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
-const DATA_VER = 2;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數學習）
+const DATA_VER = 3;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定）
 const MAX_SAMPLES_PER_TYPE = 60;
-const MAX_STEP_LOG = 300;
 const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest', 'cascadeBonus'];
 const MAX_DIGIT_SAMPLES = 12;          // 每個數字最多留幾筆字型樣本
-const CONFIRMED_STEP_KEYS = new Set(['ex1', 'chain3', 'chest1']); // 錄影和使用者已確認的步數規則
+// 一開始就確認過的步數規則：Lv1 每多 1 個 +3（錄影實測）、連鎖 3 次 +1、寶箱 2／10／50／250（使用者說的）
+const DEFAULT_CONFIRMED = ['ex1', 'chain3', 'chest1', 'chest2', 'chest3', 'chest4'];
 const BOARD_MARGIN = 20; // 棋盤圖左邊、上面留給座標文字的寬度（CSS px）
 
 const DEFAULT_SETTINGS = {
@@ -38,12 +38,12 @@ const SETTING_DEFS = [
   { section: '剩餘步數' },
   { key: 'readSteps', label: '讀遊戲畫面左上角的步數', type: 'bool', desc: '步數框的位置在「校正棋盤」調整' },
   { key: 'dawnSteps', label: '天亮時的步數', min: 0, max: 99, step: 1, desc: '步數歸零進入黑夜，天亮時刷新成這個數' },
-  { section: '額外步數（會從畫面上的步數或你的回報自動學習）' },
+  { section: '額外步數（每條規則第一次遇到時問你一次，確認後就固定）' },
   { key: 'ex0', label: '合成蛋（Lv0）每多 1 個給的步數', min: 0, max: 20, step: 1, desc: '額外步數 =（合成數 − 3）× 這個數，等級看被合成的道具；只合 3 個不給' },
   { key: 'ex1', label: '合成 Lv1 每多 1 個給的步數', min: 0, max: 20, step: 1, desc: '錄影實測是 3（4 個葉芽 +3、5 個火團 +6）' },
   { key: 'ex2', label: '合成 Lv2 每多 1 個給的步數', min: 0, max: 20, step: 1 },
   { key: 'ex3', label: '合成 Lv3 每多 1 個給的步數', min: 0, max: 20, step: 1 },
-  { key: 'chain2', label: '連鎖 2 次給的步數', min: 0, max: 20, step: 1, desc: '自己交換合成那次算第 1 次，之後每掉落一次又合成再 +1（同一輪同時合成好幾組算 1 次）。1 次不給' },
+  { key: 'chain2', label: '連鎖 2 次給的步數', min: 0, max: 20, step: 1, desc: '一次行動一共合成了幾組就算連鎖幾次：自己交換合成那組算第 1 次，同時合成兩組算 2 次，之後掉落又合成的每組再 +1。1 次不給' },
   { key: 'chain3', label: '連鎖 3 次給的步數', min: 0, max: 20, step: 1, desc: '你確認過是 +1' },
   { key: 'chain4', label: '連鎖 4 次給的步數', min: 0, max: 20, step: 1 },
   { key: 'chain5', label: '連鎖 5 次給的步數', min: 0, max: 20, step: 1 },
@@ -52,15 +52,15 @@ const SETTING_DEFS = [
   { key: 'chest2', label: '點開寶箱 Lv2 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { key: 'chest3', label: '點開寶箱 Lv3 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { key: 'chest4', label: '點開寶箱 Lv4 給的步數', min: 0, max: STEP_MAX, step: 1 },
-  { section: '價值權重' },
-  { key: 'wMerge', label: '合成出 Lv1 的價值', min: 0, max: 200, step: 1 },
-  { key: 'wGrowth', label: '每高一級的倍數', min: 1, max: 5, step: 0.1 },
-  { key: 'wStep', label: '1 步的價值', min: 0, max: 100, step: 1 },
+  { section: '價值權重（分數；除以「1 步的價值」就是值幾步）' },
+  { key: 'wMerge', label: '合成出 Lv1 的價值', min: 0, max: 200, step: 1, desc: (p) => `目前合成出 1 隻 Lv1 ≈ ${inSteps(p.wMerge, p)}` },
+  { key: 'wGrowth', label: '每高一級的倍數', min: 1, max: 5, step: 0.1, desc: (p) => `目前 Lv2 ≈ ${inSteps(p.wMerge * p.wGrowth, p)}、Lv3 ≈ ${inSteps(p.wMerge * p.wGrowth ** 2, p)}、Lv4 ≈ ${inSteps(p.wMerge * p.wGrowth ** 3, p)}。調高 = 更看重養出高等級靈獸，調低 = 更看重多賺步數` },
+  { key: 'wStep', label: '1 步的價值', min: 0, max: 100, step: 1, desc: () => '其他分數都拿這個換算成值幾步；一般不用動，調其他項就好' },
   { key: 'chestMerge', label: '寶箱留著合成的把握', min: 0, max: 1, step: 0.05, desc: '3 個寶箱合成高一級比各自點開划算（例如 3 個 Lv2 共 30 步，合成 Lv3 給 50 步）。1 = 一定湊得到；0 = 只算點開給的步數。越高越會建議留著寶箱，快沒步數時才點' },
-  { key: 'wHeal', label: '補 1 滴血的價值', min: 0, max: 300, step: 1 },
-  { key: 'wGuard', label: '雪靈狐放上守衛處的價值', min: 0, max: 300, step: 1 },
-  { key: 'wHeartKeep', label: '缺血時保留治療蛋（每顆）', min: 0, max: 200, step: 1 },
-  { key: 'wPair', label: '盤面潛力（相鄰同種道具）', min: 0, max: 20, step: 0.1 },
+  { key: 'wHeal', label: '補 1 滴血的價值', min: 0, max: 300, step: 1, desc: (p) => `缺越多越高，剩 2 步以內再加倍。目前缺 1 滴時補 1 滴 ≈ ${inSteps(p.wHeal * 1.2, p)}、缺 3 滴時 ≈ ${inSteps(p.wHeal * 1.6, p)}（滿血 5 滴時）` },
+  { key: 'wGuard', label: '雪靈狐放上守衛處的價值', min: 0, max: 300, step: 1, desc: (p) => `目前 ≈ ${inSteps(p.wGuard, p)}` },
+  { key: 'wHeartKeep', label: '缺血時保留治療蛋（每顆）', min: 0, max: 200, step: 1, desc: (p) => `缺血時把治療蛋拿去合成掉的扣分。目前每顆 ≈ ${inSteps(p.wHeartKeep, p)}` },
+  { key: 'wPair', label: '盤面潛力（相鄰同種道具）', min: 0, max: 20, step: 0.1, desc: () => '同種道具靠在一起的小加分，分數差不多時用來挑；一般不用動' },
   { section: '辨識' },
   { key: 'maxDist', label: '認不得的門檻', min: 0.03, max: 0.6, step: 0.01, desc: '和學過的樣本差距大於這個數，就當作看不清楚' },
   { key: 'unsureMargin', label: '不確定的門檻', min: 1, max: 2, step: 0.01, desc: '第二像的種類差距在這個倍數以內，就標黃圈' },
@@ -95,7 +95,7 @@ const S = {
   prevStable: null,      // 上一個穩定盤面 {codes}
   trackedKey: '',        // 已經比對過的盤面
   lastMove: null,        // 剛剛偵測到的行動（見 trackMove）
-  stepLog: [],           // 使用者回報的步數 {id, x, y, w}
+  confirmed: new Set(DEFAULT_CONFIRMED), // 確認過的額外步數規則（之後固定，不再自動改）
   dark: null,            // 棋盤被蓋住的期間 {since, steps}
   note: null,            // 'newday' | 'check'
   // 讀畫面上的步數
@@ -103,7 +103,6 @@ const S = {
   digits: [],            // 學過的數字字型 {d, f}
   ocr: { key: '', sig: '', n: 0, rd: null },  // 最近一次讀到的結果和連續相同的次數
   ask: null,             // 正在問使用者畫面上的步數 {key, kind, glyphs, sugg, R, img}
-  learnMsg: '',
   nightSeen: false,      // 步數用完後看過棋盤變暗（過了一晚）
   migrated: [],          // 載入舊版資料時自動修正的項目（顯示一次）
   // 計算建議（在背景執行緒）
@@ -139,20 +138,8 @@ function load() {
     if (Array.isArray(d.digits)) {
       S.digits = d.digits.map((t) => ({ d: t.d, f: unpackFeature(t.f), h: t.h })).filter((t) => t.f.length === GLYPH_LEN);
     }
-    if (Array.isArray(d.stepLog)) {
-      S.stepLog = d.stepLog
-        .map((o) => ({ ...o, x: migrateX(o.x) }))
-        .filter((o) => o.x && Number.isFinite(o.y));
-      if (ver < 2) {
-        // v1 在天亮時會把「刷新的步數」記成昨天最後一步多給的步數（例如 +5），這些紀錄去掉
-        const ds = Math.round(Number(S.settings.dawnSteps)) || 5;
-        const before = S.stepLog.length;
-        S.stepLog = S.stepLog.filter((o) => !(o.y === ds && predictExtra(o.x, S.settings) <= 1));
-        const dropped = before - S.stepLog.length;
-        if (dropped) S.migrated.push(`清掉 ${dropped} 筆天亮時記錯的步數紀錄`);
-        if (S.stepLog.length) relearn();
-      }
-    }
+    if (Array.isArray(d.confirmed)) S.confirmed = new Set(d.confirmed.filter((k) => STEP_KEYS.includes(k)));
+    if (d.settings && ver < 3) migrateRulesV3(ver, Array.isArray(d.stepLog) && d.stepLog.length > 0);
   } catch (e) {
     console.warn('讀取儲存資料失敗', e);
   }
@@ -171,6 +158,22 @@ function migrateSettingsV2(st) {
   if (fixed.length) S.migrated.push(fixed.join('、'));
 }
 
+// v1／v2 → v3：額外步數原本從每一步的結果一直重新估計（運氣好的連鎖會讓數字跑掉），
+// 改成每條規則第一次遇到時問一次、確認後固定。只有使用者說過的規則算已確認。
+// v1 自動學的數字有天亮時記錯的紀錄，恢復預設；v2 的保留，但標成還沒確認，下次遇到會再問。
+function migrateRulesV3(ver, hadLog) {
+  S.confirmed = new Set(DEFAULT_CONFIRMED);
+  const learned = STEP_KEYS.filter((k) => !S.confirmed.has(k) && S.settings[k] !== DEFAULT_PARAMS[k]);
+  let msg = '額外步數改成每條規則第一次遇到時問你一次，確認後就固定';
+  if (learned.length && ver < 2 && hadLog) {
+    for (const k of learned) S.settings[k] = DEFAULT_PARAMS[k];
+    msg += `；以前自動學的 ${learned.map((k) => STEP_LABELS[k]).join('、')} 恢復預設`;
+  } else if (learned.length) {
+    msg += `；以前自動學的 ${learned.map((k) => `${STEP_LABELS[k]} ${S.settings[k]} 步`).join('、')} 還沒確認，下次遇到會再問`;
+  }
+  S.migrated.push(msg);
+}
+
 function serialize() {
   return JSON.stringify({
     v: 1,
@@ -181,7 +184,7 @@ function serialize() {
     samples: S.samples.map((s) => ({ c: s.code, f: packFeature(s.f) })),
     icons: S.icons,
     refMedian: S.refMedian,
-    stepLog: S.stepLog,
+    confirmed: [...S.confirmed],
     stepRect: S.stepRect,
     digits: S.digits.map((t) => ({ d: t.d, f: packFeature(t.f), h: Math.round(t.h * 1000) / 1000 })),
   });
@@ -582,47 +585,67 @@ function reportExtra(v) {
   }
   lm.reported = v;
   lm.manual = true;
-  logObservation(lm, v);
-  const changed = relearn();
+  lm.showManual = false;
+  observeExtra(lm, v);
   save();
   S.solvedKey = '';
   if (S.cur && S.cur.codes) runSolve(); else renderAll();
-  setStatus(changed.length ? `學到了：${changed.join('、')}` : `已記錄：實際 +${v} 步`, 'ok');
+  setStatus(`已記錄：實際 +${v} 步`, 'ok');
 }
 
-function logObservation(lm, y) {
-  S.stepLog = S.stepLog.filter((o) => o.id !== lm.id);
-  S.stepLog.push({ id: lm.id, x: lm.det.x, y, w: lm.det.mis ? 0.5 : 1 });
-  if (S.stepLog.length > MAX_STEP_LOG) S.stepLog.splice(0, S.stepLog.length - MAX_STEP_LOG);
+// 拿到這一步實際加了幾步（畫面上的步數或使用者回報）。
+// 只用到已確認的規則：不改設定（多出來的多半是新掉下來的道具又連鎖了）。
+// 只用到一條還沒確認的規則：問使用者一次（見 renderMove），確認後就固定。
+function observeExtra(lm, actual) {
+  lm.actual = actual;
+  if (lm.rule && lm.rule.state === 'locked') return; // 這一步已經用來確認過規則
+  const r = ruleFromObservation(lm.det.x, actual, S.settings, S.confirmed);
+  if (!r) { lm.rule = null; return; }
+  const state = r.kind === 'one' && r.rest >= 0 ? 'ask' : 'info';
+  lm.rule = { ...r, state };
 }
 
-// 這一步的預計額外步數是不是只用到已確認的規則（例如沒合成、Lv1 合成、寶箱 Lv1）
+// 使用者確認（或自己填）這條規則給幾步：之後固定
+function confirmRule(v) {
+  const lm = S.lastMove, r = lm && lm.rule;
+  if (!r || r.kind !== 'one' || r.state !== 'ask' || !Number.isFinite(v) || v < 0) return;
+  const key = r.key;
+  v = Math.min(STEP_MAX, Math.round(v));
+  lm.ruleUndo = { key, prev: S.settings[key], was: S.confirmed.has(key) };
+  S.settings[key] = v;
+  S.confirmed.add(key);
+  r.state = 'locked'; r.value = v;
+  lm.det.extra = predictExtra(lm.det.x, S.settings);
+  lm.certain = isCertain(lm.det);
+  save();
+  S.solvedKey = '';
+  if (S.cur && S.cur.codes) runSolve(); else renderAll();
+  setStatus(`記住了：${STEP_LABELS[key]} 給 ${v} 步，之後固定`, 'ok');
+}
+
+// 這次不算（例如新掉下來的道具又自己合成），下次遇到再問
+function skipRule() {
+  const lm = S.lastMove, r = lm && lm.rule;
+  if (!r || r.state !== 'ask') return;
+  r.state = 'skipped';
+  renderMove();
+}
+
+// 這一步的預計額外步數是不是只用到已確認的規則（例如沒合成、Lv1 合成、寶箱）
 function isCertain(det) {
   if (det.kind !== 'move') return false;
-  return det.x.every((v, k) => {
-    if (!v) return true;
-    const key = STEP_KEYS[k];
-    return CONFIRMED_STEP_KEYS.has(key) || S.stepLog.filter((o) => o.x[k]).length >= 2;
-  });
+  return det.x.every((v, k) => !v || S.confirmed.has(STEP_KEYS[k]));
 }
 
-function relearn() {
-  const fit = fitStepParams(S.stepLog, DEFAULT_PARAMS);
-  const changed = [];
-  for (const [k, v] of Object.entries(fit)) {
-    if (S.settings[k] !== v) { changed.push(`${STEP_LABELS[k]} +${v}`); S.settings[k] = v; }
-  }
-  return changed;
-}
-
-// 「不是這步」：撤銷自動更新
+// 「不是這步」：撤銷自動更新（這一步確認的規則也還原）
 function undoMove() {
   const lm = S.lastMove;
   if (!lm) return;
   revertMoveEffects(lm);
-  if (lm.reported != null) {
-    S.stepLog = S.stepLog.filter((o) => o.id !== lm.id);
-    relearn();
+  const u = lm.ruleUndo;
+  if (u) {
+    S.settings[u.key] = u.prev;
+    if (!u.was) S.confirmed.delete(u.key);
   }
   S.lastMove = null;
   save();
@@ -694,8 +717,9 @@ function stepReading(key, force) {
   if (E == null || R === E) { acceptSteps(R, key, rd); return; }
   if (!force && o.n < 3) return;
   const lm = S.lastMove && S.lastMove.toKey === key ? S.lastMove : null;
-  // 推算很有把握卻跟畫面不同：比較可能是數字認錯（例如沒看過的 8 被當成 6），問一下
-  if (lm && lm.certain && !lm.manual && lm.auto == null) setAsk(rd, key, 'conflict', [R, E]);
+  // 推算很有把握，畫面卻比推算少：比較可能是數字認錯（例如沒看過的 8 被當成 6），問一下。
+  // 比推算多是正常的：新掉下來的道具又連鎖了
+  if (lm && lm.certain && !lm.manual && lm.auto == null && R < E) setAsk(rd, key, 'conflict', [R, E]);
   else acceptSteps(R, key, rd);
 }
 
@@ -715,7 +739,6 @@ function newDay(R, key, rd) {
   if (S.prevStable && S.prevStable.key === key) S.prevStable.steps = R;
   S.note = 'newday';
   S.nightSeen = false;
-  S.learnMsg = '';
   save();
 }
 
@@ -740,11 +763,9 @@ function acceptSteps(R, key, rd) {
   if (S.prevStable && S.prevStable.key === key && S.prevStable.steps !== R) { S.prevStable.steps = R; }
   if (lm && lm.det.kind === 'move' && lm.stepsBefore != null && !lm.manual) {
     const actual = R - lm.stepsBefore + lm.det.cost;
-    if (actual >= 0 && actual <= 60 && lm.auto !== actual) {
+    if (actual >= 0 && actual <= STEP_MAX && lm.auto !== actual) {
       lm.auto = actual; lm.reported = actual; lm.stepsAfter = R;
-      logObservation(lm, actual);
-      const changed = relearn();
-      S.learnMsg = changed.length ? `學到了：${changed.join('、')}` : '';
+      observeExtra(lm, actual);
       dirty = true;
     }
   }
@@ -772,7 +793,6 @@ function answerAsk(v) {
   if (!a || !Number.isFinite(v) || v < 0) return;
   const n = addDigitSamples(a.glyphs, v, 0);
   S.ask = null;
-  S.learnMsg = '';
   if (isDawnReading(v)) newDay(v, a.key, null); else acceptSteps(v, a.key, null);
   save();
   S.solvedKey = '';
@@ -903,6 +923,45 @@ function drawStepPreview(cv, img, glyphs, cssH) {
   for (const b of glyphs || []) g.strokeRect(b.x0 - 1, b.y0 - 1, b.x1 - b.x0 + 3, b.y1 - b.y0 + 3);
 }
 
+// 規則的說法：「合成 Lv2 每多 1 個給 4 步」「連鎖 2 次給 1 步」「寶箱 Lv2 給 10 步」
+function ruleSentence(key, v) {
+  return key.startsWith('chest') ? `點開${STEP_LABELS[key]} 給 ${v} 步` : `${STEP_LABELS[key]}給 ${v} 步`;
+}
+
+// 這條規則這一步用到幾次的說法
+function ruleUse(r) {
+  if (r.key.startsWith('ex')) {
+    const L = Number(r.key.slice(2));
+    return `合成${L ? ' Lv' + L + ' ' : '蛋'}比 3 個多了 ${r.count} 個`;
+  }
+  if (r.key.startsWith('chain')) {
+    const k = Number(r.key.slice(5));
+    return `一共合成 ${k} 組${k >= CHAIN_MAX ? '以上' : ''}` + (r.count > 1 ? `（${r.count} 回）` : '');
+  }
+  return r.count > 1 ? `點開 ${r.count} 個${STEP_LABELS[r.key]}` : `點開${STEP_LABELS[r.key]}`;
+}
+
+function ruleQuestion(lm) {
+  const r = lm.rule;
+  const head = `第一次遇到「${STEP_LABELS[r.key]}」：這步${ruleUse(r)}，實際 +${lm.actual} 步` +
+    (r.known ? `，扣掉已確認的 +${r.known} 剩 ${r.rest} 步` : '');
+  if (r.value == null) return `${head}，${r.count} 個除不盡，多半是新掉下來的道具又連鎖了。知道正確的數字可以自己填，不然這次先不算。`;
+  return `${head} → ${ruleSentence(r.key, r.value)}，對嗎？（新掉下來的道具又自己合成的話，選「這次不算」）`;
+}
+
+// 實際步數跟預計比較的說明（剩餘步數照畫面或回報；確認過的規則不會因為這樣改掉）
+function extraNote(lm, actual) {
+  const r = lm.rule, pred = lm.det.extra;
+  if (r && r.state === 'locked') return `記住了：${ruleSentence(r.key, r.value)}，之後固定`;
+  if (r && r.state === 'skipped') return `這次不算，下次遇到「${STEP_LABELS[r.key]}」再問`;
+  if (r && r.kind === 'many') return `這步同時用到還沒確認的${r.keys.map((k) => `「${STEP_LABELS[k]}」`).join('')}，分不開，這次不問`;
+  if (r && r.state === 'ask') return `「${STEP_LABELS[r.key]}」還沒確認`;
+  if (r && r.kind === 'one') return `比已確認的規則算出來的 +${r.known} 還少，可能認錯了上一步，這次不問`;
+  if (actual === pred) return '跟預計一樣';
+  if (actual > pred) return `比預計多 ${actual - pred} 步，多半是新掉下來的道具又連鎖了；設定不會改`;
+  return `比預計少 ${pred - actual} 步，可能認錯了上一步或數字；設定不會改`;
+}
+
 function renderMove() {
   const card = $('moveCard');
   const lm = S.lastMove;
@@ -946,18 +1005,27 @@ function renderMove() {
   else if (g.stepsLeft == null) parts.push('填了剩餘步數就會自動追蹤');
   else if (lm.applied != null) parts.push(`剩 ${g.stepsLeft} 步`);
   $('mvDetail').textContent = parts.join('，');
+  const r = lm.rule;
+  if (r && r.state === 'ask' && !lm.showManual) {
+    // 第一次遇到這條規則：問一次，確認後固定
+    $('mvAsk').textContent = ruleQuestion(lm);
+    const list = [];
+    if (r.value != null) list.push({ v: 'ruleOk', text: `對，記住 ${r.value} 步`, cls: 'pred' });
+    list.push({ v: 'ruleFill', text: r.value != null ? '不對，我自己填' : '我自己填', cls: '' });
+    list.push({ v: 'ruleSkip', text: '運氣好又連鎖，這次不算', cls: '' });
+    setButtons(['rule', lm.id, r.key, r.value].join('|'), list);
+    return;
+  }
   const waiting = !auto && !lm.manual && lm.stepsBefore != null && S.settings.readSteps;
   if ((auto || waiting) && !lm.showManual) {
-    // 讀得到畫面上的步數：自動學，不用點
-    $('mvAsk').textContent = waiting
-      ? '等畫面上的步數停下來…'
-      : (lm.auto === d.extra ? '跟預計一樣，已自動記錄' : '跟預計不同，已自動學起來') + (S.learnMsg ? `。${S.learnMsg}` : '');
+    // 讀得到畫面上的步數：剩餘步數照畫面，不用點
+    $('mvAsk').textContent = waiting ? '等畫面上的步數停下來…' : extraNote(lm, lm.auto);
     setButtons('fix|' + (waiting ? 'w' : 'a'), [{ v: 'fix', text: waiting ? '自己填' : '讀錯了？', cls: '' }]);
     return;
   }
   $('mvAsk').textContent = lm.reported == null
-    ? '實際加了幾步？點一下就會學起來'
-    : `已記錄：實際 +${lm.reported} 步` + (lm.reported === d.extra ? '，跟預計一樣' : `（預計 +${d.extra}）`) + '。點別的數字可以改';
+    ? '實際加了幾步？點一下就會記錄'
+    : `已記錄：實際 +${lm.reported} 步。` + extraNote(lm, lm.reported) + '。點別的數字可以改';
   const choices = [...EXTRA_CHOICES];
   for (const v of [d.extra, lm.reported]) if (v != null && !choices.includes(v)) choices.push(v);
   choices.sort((a, b) => a - b);
@@ -1612,6 +1680,14 @@ function renderSettings() {
     const id = 'set_' + d.key;
     const lab = document.createElement('label');
     lab.htmlFor = id; lab.textContent = d.label;
+    const isRule = STEP_KEYS.includes(d.key);
+    if (isRule) {
+      const tag = document.createElement('span');
+      const ok = S.confirmed.has(d.key);
+      tag.className = 'rule-tag' + (ok ? ' ok' : '');
+      tag.textContent = ok ? '已確認' : '還沒確認';
+      lab.append(' ', tag);
+    }
     let input;
     if (d.type === 'bool') {
       input = document.createElement('input');
@@ -1639,6 +1715,12 @@ function renderSettings() {
         const c = Math.min(d.max, Math.max(d.min, v));
         S.settings[d.key] = c;
         if (c !== v) { input.value = c; setStatus(`「${d.label}」只能填 ${d.min}～${d.max}，已改成 ${c}`, 'warn'); }
+        if (isRule && !S.confirmed.has(d.key)) {
+          // 自己填的規則就算確認了，之後不會再問
+          S.confirmed.add(d.key);
+          const tag = lab.querySelector('.rule-tag');
+          if (tag) { tag.className = 'rule-tag ok'; tag.textContent = '已確認'; }
+        }
         settingsChanged();
       });
     }
@@ -1646,7 +1728,8 @@ function renderSettings() {
     form.append(lab, input);
     if (d.desc) {
       const ds = document.createElement('div');
-      ds.className = 'desc'; ds.textContent = d.desc;
+      ds.className = 'desc';
+      if (typeof d.desc === 'function') { ds.dataset.key = d.key; ds.textContent = d.desc(S.settings); } else ds.textContent = d.desc;
       form.appendChild(ds);
     }
   }
@@ -1659,12 +1742,30 @@ function renderSettings() {
   $('digitInfo').textContent = ds.length
     ? `已學會畫面上的數字：${ds.join(' ')}（共 ${S.digits.length} 筆樣本）。`
     : '還沒學過畫面上的數字；第一次讀步數時會請你教一次。';
-  $('stepLogInfo').textContent = S.stepLog.length
-    ? `已回報 ${S.stepLog.length} 次「實際加了幾步」，上面的額外步數就是從這些回報學來的。`
-    : '還沒有回報過步數。每走一步後，在「上一步」卡片點實際加了幾步，就會學起來。';
+  const open = STEP_KEYS.filter((k) => !S.confirmed.has(k));
+  $('stepLogInfo').textContent = open.length
+    ? `額外步數還沒確認的規則：${open.map((k) => STEP_LABELS[k]).join('、')}。第一次遇到時會在「上一步」卡片問你一次，確認後就固定；運氣好掉下來又連鎖多給的步數不會改到設定。`
+    : '額外步數的規則都確認過了，之後只會照畫面更新剩餘步數，不會再改設定。';
+}
+
+// 分數換算成「值幾步」
+function inSteps(v, p) {
+  const ws = Number(p.wStep);
+  if (!(ws > 0)) return '—';
+  const x = v / ws;
+  return `${x >= 10 ? Math.round(x) : Math.round(x * 10) / 10} 步`;
+}
+
+// 說明文字裡有隨設定變動的數字（例如「≈ 3 步」）：設定改了就更新
+function refreshSettingDescs() {
+  for (const el of document.querySelectorAll('#settingsForm .desc[data-key]')) {
+    const d = SETTING_DEFS.find((x) => x.key === el.dataset.key);
+    if (d && typeof d.desc === 'function') el.textContent = d.desc(S.settings);
+  }
 }
 
 function settingsChanged() {
+  refreshSettingDescs();
   save();
   restartTimer();
   S.solvedKey = '';
@@ -1718,13 +1819,14 @@ function bind() {
     S.digits = []; S.ask = null; save(); renderSettings();
   });
   $('clearStepLog').addEventListener('click', () => {
-    if (!confirm('確定要清除所有步數回報紀錄嗎？額外步數會恢復預設值。')) return;
-    S.stepLog = [];
+    if (!confirm('額外步數恢復預設值，只保留一開始就確認過的規則（Lv1 每多 1 個 +3、連鎖 3 次 +1、寶箱 2／10／50／250），其他之後重新問你。確定嗎？')) return;
+    S.confirmed = new Set(DEFAULT_CONFIRMED);
     for (const k of STEP_KEYS) S.settings[k] = DEFAULT_SETTINGS[k];
-    save(); renderSettings();
+    save(); renderSettings(); S.solvedKey = '';
   });
   $('resetSettings').addEventListener('click', () => {
-    S.settings = { ...DEFAULT_SETTINGS }; save(); renderSettings(); restartTimer();
+    S.settings = { ...DEFAULT_SETTINGS }; S.confirmed = new Set(DEFAULT_CONFIRMED);
+    save(); renderSettings(); restartTimer(); S.solvedKey = '';
   });
   $('exportData').addEventListener('click', () => {
     const box = $('dataBox');
@@ -1787,6 +1889,17 @@ function bind() {
     const lm = S.lastMove;
     if (!lm || lm.det.kind !== 'move') return;
     if (b.dataset.v === 'fix') { lm.showManual = true; renderMove(); return; }
+    if (b.dataset.v === 'ruleOk') { confirmRule(lm.rule && lm.rule.value); return; }
+    if (b.dataset.v === 'ruleSkip') { skipRule(); return; }
+    if (b.dataset.v === 'ruleFill') {
+      const r = lm.rule;
+      if (!r) return;
+      const t = prompt(`${STEP_LABELS[r.key]}給幾步？確認後就固定（之後可以在設定改）`, String(r.value ?? S.settings[r.key]));
+      if (t == null || t.trim() === '') return;
+      const v = Math.round(Number(t));
+      if (Number.isFinite(v) && v >= 0) confirmRule(v);
+      return;
+    }
     if (b.dataset.v === 'more') {
       const t = prompt('實際加了幾步？', String(lm.reported ?? lm.det.extra));
       if (t == null) return;
@@ -1833,4 +1946,4 @@ if (S.migrated.length) {
 
 // 測試和除錯用：idle() 等建議算完
 const idle = () => new Promise((res) => { const w = () => (S.solving ? setTimeout(w, 20) : res()); w(); });
-window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, idle };
+window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, confirmRule, skipRule, idle };

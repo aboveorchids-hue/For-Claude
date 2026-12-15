@@ -33,7 +33,7 @@
         <li>第一次會請你<b>校正棋盤</b>：把框線對齊 6×6 的格子。</li>
         <li>接著<b>標記道具</b>：長得一樣的格子會分成一組，每組選一次是什麼就好。</li>
         <li>之後畫面一停下來，這裡就會顯示最好的下一步。認錯的格子直接點它改正。</li>
-        <li>剩餘步數會直接讀遊戲畫面左上角的數字（第一次請你教一次是幾）；每走一步加了幾步也會自動學起來。</li>
+        <li>剩餘步數會直接讀遊戲畫面左上角的數字（第一次請你教一次是幾）。額外步數的規則第一次遇到時會問你一次，確認後就固定。</li>
       </ol>
     </div>
 
@@ -171,7 +171,7 @@
         <button id="importData">匯入</button>
         <button id="clearSamples" class="danger">清除道具樣本</button>
         <button id="clearDigits" class="danger">清除步數數字</button>
-        <button id="clearStepLog" class="danger">清除步數紀錄</button>
+        <button id="clearStepLog" class="danger">額外步數恢復預設（重新問）</button>
         <button id="resetSettings">設定恢復預設</button>
       </div>
       <textarea id="dataBox" class="data-box" hidden placeholder="把匯出的文字貼在這裡，再按一次「匯入」"></textarea>

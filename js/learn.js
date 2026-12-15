@@ -1,12 +1,12 @@
-// 從前後兩個穩定盤面推測「剛剛走了哪一步」，以及從使用者回報的步數學習額外步數公式。
+// 從前後兩個穩定盤面推測「剛剛走了哪一步」，以及用實際加的步數推出還沒確認的額外步數規則。
 // 純函式，瀏覽器和 Node 都能跑。
 
 import { N, levelOf } from './types.js';
 import { listActions, applyAction, actionCost, actionKey, chainKey, chainCount } from './solver.js';
 
-// 會學習的參數（都是「給幾步」）。特徵向量 x 的每一格對應這裡的一個參數：
+// 額外步數的規則（都是「給幾步」）。特徵向量 x 的每一格對應這裡的一條規則：
 // 額外步數 ≈ Σ x[k] × 參數[k]
-// chainK：一次行動連鎖 K 次（自己那次算第 1 次，之後每輪掉落又合成 +1；chain6 = 6 次以上），這一次給的步數
+// chainK：一次行動一共合成 K 組（自己那次算第 1 組；chain6 = 6 次以上），這一次給的步數
 export const STEP_KEYS = [
   'ex0', 'ex1', 'ex2', 'ex3',
   'chain2', 'chain3', 'chain4', 'chain5', 'chain6',
@@ -14,20 +14,6 @@ export const STEP_KEYS = [
 ];
 const KI = Object.fromEntries(STEP_KEYS.map((k, i) => [k, i]));
 export const STEP_MAX = 999;
-
-// 舊版（v1）的特徵：[ex0..ex3, 連鎖合成的組數, chest1..4]。連鎖 c 組多半是掉落後合成 c 輪，換成「連鎖 c+1 次」
-const OLD_KEYS_V1 = ['ex0', 'ex1', 'ex2', 'ex3', 'cascadeBonus', 'chest1', 'chest2', 'chest3', 'chest4'];
-export function migrateX(x) {
-  if (!Array.isArray(x)) return null;
-  if (x.length === STEP_KEYS.length) return x;
-  if (x.length !== OLD_KEYS_V1.length) return null;
-  const nx = new Array(STEP_KEYS.length).fill(0);
-  for (let k = 0; k < OLD_KEYS_V1.length; k++) {
-    const key = OLD_KEYS_V1[k];
-    if (key === 'cascadeBonus') { if (x[k] > 0) nx[KI[chainKey(x[k] + 1)]] += 1; } else nx[KI[key]] = x[k];
-  }
-  return nx;
-}
 
 const SINGLE_TOL = 2;   // 單一步：最多容許幾格對不上（辨識誤差）
 const PAIR_TOL = 1;     // 兩步連著做：要求更嚴格，避免亂湊
@@ -139,51 +125,26 @@ export function detectMove(prev, next, ctx, P, hint = []) {
   };
 }
 
-// 用使用者回報的實際步數，以加權脊迴歸（往預設值收斂）估計每個參數。
-// log：[{x, y, w}]。只回傳有資料的參數，四捨五入成整數。
-export function fitStepParams(log, prior, lambda = 0.3) {
-  const K = STEP_KEYS.length;
-  const idx = [];
-  for (let k = 0; k < K; k++) if (log.some((o) => o.x[k])) idx.push(k);
-  if (!idx.length) return {};
-  const m = idx.length;
-  const A = Array.from({ length: m }, () => new Array(m).fill(0));
-  const b = new Array(m).fill(0);
-  for (const o of log) {
-    const w = o.w ?? 1;
-    for (let i = 0; i < m; i++) {
-      const xi = o.x[idx[i]];
-      if (!xi) continue;
-      b[i] += w * xi * o.y;
-      for (let j = 0; j < m; j++) A[i][j] += w * xi * o.x[idx[j]];
-    }
+// 一次觀察到的實際額外步數 actual，推出「唯一一條還沒確認的規則」該給幾步。
+// confirmed：已確認的規則 key（Set 或陣列），這些照設定的數字算。
+// 回傳 null：這一步只用到已確認的規則（或沒有額外步數的規則），不用問。
+//   { kind: 'one', key, count, known, rest, value }
+//       count：這條規則這一步用到幾次（例如 Lv2 多了 2 個）；known：已確認的部分給的步數
+//       rest = actual − known；value = rest ÷ count，除不盡或是負的時為 null
+//   { kind: 'many', keys, known }：同時用到兩條以上還沒確認的規則，分不開
+export function ruleFromObservation(x, actual, P, confirmed) {
+  const has = (k) => (confirmed instanceof Set ? confirmed.has(k) : confirmed.includes(k));
+  let known = 0;
+  const open = [];
+  for (let k = 0; k < STEP_KEYS.length; k++) {
+    if (!x[k]) continue;
+    const key = STEP_KEYS[k];
+    if (has(key)) known += x[k] * (Number(P[key]) || 0);
+    else open.push(k);
   }
-  for (let i = 0; i < m; i++) {
-    A[i][i] += lambda;
-    b[i] += lambda * (Number(prior[STEP_KEYS[idx[i]]]) || 0);
-  }
-  const theta = solveLinear(A, b);
-  const out = {};
-  idx.forEach((k, i) => { out[STEP_KEYS[k]] = Math.min(STEP_MAX, Math.max(0, Math.round(theta[i]))); });
-  return out;
+  if (!open.length) return null;
+  if (open.length > 1) return { kind: 'many', keys: open.map((k) => STEP_KEYS[k]), known };
+  const k = open[0], count = x[k], rest = actual - known;
+  const value = rest >= 0 && rest % count === 0 && rest / count <= STEP_MAX ? rest / count : null;
+  return { kind: 'one', key: STEP_KEYS[k], count, known, rest, value };
 }
-
-// 高斯消去法（部分選主元）
-function solveLinear(A, b) {
-  const n = b.length;
-  const M = A.map((row, i) => [...row, b[i]]);
-  for (let c = 0; c < n; c++) {
-    let p = c;
-    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
-    [M[c], M[p]] = [M[p], M[c]];
-    const d = M[c][c] || 1e-9;
-    for (let r = 0; r < n; r++) {
-      if (r === c) continue;
-      const f = M[r][c] / d;
-      if (!f) continue;
-      for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
-    }
-  }
-  return M.map((row, i) => row[n] / (row[i] || 1e-9));
-}
-

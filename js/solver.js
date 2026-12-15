@@ -10,8 +10,8 @@
 // - 額外步數：(合成數量 − 3) × 每多 1 個的步數，依被合成的道具等級而定（蛋 = Lv0）。
 //   預設 Lv0 2、Lv1 3、Lv2 4、Lv3 5；錄影實測：4 個葉芽(Lv1) +3、5 個火團(Lv1) +6。
 //   金元寶合成寶箱本身不給步數，要點開才給。
-//   連鎖：一次行動裡合成了幾輪（自己交換那次算第 1 次，之後每掉落一次又合成算 1 次；
-//   同一輪同時合成好幾組也只算 1 次）。1 次不加、3 次 +1（使用者確認），其他從畫面上的步數學習。
+//   連鎖：一次行動裡一共合成了幾組（自己交換那次算第 1 次，同時合成兩組算 2 次，
+//   之後掉落又合成的每一組再 +1）。1 次不加、3 次 +1（使用者確認），其他第一次遇到時問使用者。
 
 import {
   N, EMPTY, UNKNOWN, HEAL_EGG, DEFAULT_FOX, GOLD, MAX_LEVEL,
@@ -26,9 +26,9 @@ export const DEFAULT_PARAMS = {
   discount: 0.85,      // 越後面的步驟越不確定（會有新道具掉下來）
   // 額外步數：合成數量每多 1 個（超過 3 個的部分）給的步數，依被合成的道具等級
   ex0: 2, ex1: 3, ex2: 4, ex3: 5,
-  // 連鎖 k 次（自己那次算第 1 次，之後每輪掉落又合成 +1）給的步數；6 = 6 次以上
+  // 連鎖 k 次（一次行動合成了 k 組，自己那次算第 1 組）給的步數；6 = 6 次以上
   chain2: 0, chain3: 1, chain4: 1, chain5: 1, chain6: 2,
-  // 點開寶箱給的步數（使用者回報，也會從畫面上的步數學習）
+  // 點開寶箱給的步數（使用者回報）
   chest1: 2, chest2: 10, chest3: 50, chest4: 250,
   chestMerge: 0.7,     // 寶箱留著湊 3 個合成高一級的把握（0 = 只算點開給的步數）
   // 價值權重
@@ -133,11 +133,9 @@ export function extraFor(code, n, P) {
 export const CHAIN_MAX = 6;
 export const chainKey = (k) => 'chain' + Math.min(CHAIN_MAX, k);
 
-// 一次行動的連鎖次數：合成了幾輪（同一輪同時合成好幾組算 1 次）
+// 一次行動的連鎖次數：一共合成了幾組（同時合成兩組算 2 次，掉落後又合成的每組再 +1）
 export function chainCount(merges) {
-  let k = 0;
-  for (const m of merges) if (m.wave + 1 > k) k = m.wave + 1;
-  return k;
+  return merges ? merges.length : 0;
 }
 
 // 連鎖 k 次給的步數（自己那次算第 1 次）

@@ -1,7 +1,7 @@
 // 用錄影裡實際出現過的盤面驗證規則與搜尋。執行：node tests/solver.test.mjs
 import assert from 'node:assert/strict';
 import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, DEFAULT_PARAMS } from '../js/solver.js';
-import { detectMove, fitStepParams, predictExtra, migrateX, STEP_KEYS } from '../js/learn.js';
+import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS } from '../js/learn.js';
 import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, cellName } from '../js/types.js';
 
 const T = {
@@ -200,18 +200,20 @@ test('湊得到第 3 個寶箱時：先合成，不要先點開', () => {
   assert.ok(merge.score > open.score);
 });
 
-test('連鎖：自己那次算第 1 次，每輪掉落又合成 +1；1 次不給、3 次 +1，其他照設定', () => {
+test('連鎖：一共合成幾組就算幾次（同時兩組算 2 次）；1 次不給、3 次 +1，其他照設定', () => {
   assert.equal(chainBonus(1, DEFAULT_PARAMS), 0);
   assert.equal(chainBonus(2, DEFAULT_PARAMS), 0);
   assert.equal(chainBonus(3, DEFAULT_PARAMS), 1);
   assert.equal(chainBonus(9, { ...DEFAULT_PARAMS, chain6: 4 }), 4);
-  // 0.7 秒盤面 C3↔C4 同時合成 2 組（小火龍、水殼）：同一輪，只算連鎖 1 次，照錄影 +6
+  // 0.7 秒盤面 C3↔C4 同時合成 2 組（小火龍、水殼）：算連鎖 2 次。預設連鎖 2 次不給 → 照錄影 +6
   const b = Int8Array.from(board07);
   const a = 2 * 6 + 2, c = 3 * 6 + 2;
   [b[a], b[c]] = [b[c], b[a]];
+  const r0 = resolve(Int8Array.from(b), [a, c], DEFAULT_PARAMS);
+  assert.equal(chainCount(r0.merges), 2);
+  assert.equal(r0.extra, 6);
   const r = resolve(b, [a, c], { ...DEFAULT_PARAMS, chain2: 2 });
-  assert.equal(chainCount(r.merges), 1);
-  assert.equal(r.extra, 6);
+  assert.equal(r.extra, 8);
   // 金元寶合成寶箱、掉下來又跟兩個寶箱合成寶箱 Lv2：連鎖 2 次
   const g = parse([
     '寶箱 寶箱 水滴 金元寶 金元寶 葉芽',
@@ -292,41 +294,44 @@ test('只有 1 格不同：當作辨識誤差，不算一步', () => {
   assert.equal(detectMove(board07, board07, hp5, DEFAULT_PARAMS).kind, 'same');
 });
 
-// ---------- 學習額外步數 ----------
-test('從回報學習：寶箱 Lv1 回報 +3 → 學成 3；沒資料的參數不動', () => {
-  const x = new Array(STEP_KEYS.length).fill(0);
-  x[STEP_KEYS.indexOf('chest1')] = 1;
-  const fit = fitStepParams([{ x, y: 3 }], DEFAULT_PARAMS);
-  assert.deepEqual(fit, { chest1: 3 });
+// ---------- 額外步數規則：問一次就固定 ----------
+const CONF = ['ex1', 'chain3', 'chest1', 'chest2', 'chest3', 'chest4'];
+const feat = (o) => { const x = new Array(STEP_KEYS.length).fill(0); for (const [k, v] of Object.entries(o)) x[STEP_KEYS.indexOf(k)] = v; return x; };
+
+test('規則：只用到已確認的規則 → 不用問（多出來的步數不改設定）', () => {
+  assert.equal(ruleFromObservation(feat({ ex1: 1 }), 3, DEFAULT_PARAMS, CONF), null);
+  assert.equal(ruleFromObservation(feat({ ex1: 1 }), 4, DEFAULT_PARAMS, CONF), null);   // 運氣好又連鎖
+  assert.equal(ruleFromObservation(feat({}), 1, DEFAULT_PARAMS, new Set(CONF)), null);
 });
 
-test('從回報學習：5 個蛋合成回報 +2 → Lv0 每多 1 個 = 1；Lv1 照舊 3', () => {
-  const x0 = new Array(STEP_KEYS.length).fill(0); x0[0] = 2;      // 5 個 Lv0
-  const x1 = new Array(STEP_KEYS.length).fill(0); x1[1] = 1;      // 4 個 Lv1
-  const x2 = new Array(STEP_KEYS.length).fill(0); x2[1] = 2;      // 5 個 Lv1
-  const fit = fitStepParams([{ x: x0, y: 2 }, { x: x1, y: 3 }, { x: x2, y: 6 }], DEFAULT_PARAMS);
-  assert.equal(fit.ex0, 1);
-  assert.equal(fit.ex1, 3);
-  assert.equal(fit.ex2, undefined);
+test('規則：第一次 Lv2 合成 5 個、實際 +8 → 每多 1 個給 4 步', () => {
+  const r = ruleFromObservation(feat({ ex2: 2 }), 8, DEFAULT_PARAMS, CONF);
+  assert.deepEqual(r, { kind: 'one', key: 'ex2', count: 2, known: 0, rest: 8, value: 4 });
 });
 
-test('舊版紀錄的「連鎖組數」轉成「連鎖幾次」（前面有自己那 1 次）', () => {
-  const old = [0, 1, 0, 0, 1, 0, 0, 0, 0];          // v1：4 個 Lv1、連鎖 1 組
-  const x = migrateX(old);
-  assert.equal(x.length, STEP_KEYS.length);
-  assert.equal(x[STEP_KEYS.indexOf('ex1')], 1);
-  assert.equal(x[STEP_KEYS.indexOf('chain2')], 1);
-  const old2 = [0, 0, 0, 0, 7, 0, 1, 0, 0];         // 連鎖 7 組、寶箱 Lv2
-  const x2 = migrateX(old2);
-  assert.equal(x2[STEP_KEYS.indexOf('chain6')], 1);
-  assert.equal(x2[STEP_KEYS.indexOf('chest2')], 1);
+test('規則：扣掉已確認的部分（Lv1 多 1 個 +3）再算連鎖 2 次', () => {
+  const r = ruleFromObservation(feat({ ex1: 1, chain2: 1 }), 4, DEFAULT_PARAMS, CONF);
+  assert.equal(r.key, 'chain2');
+  assert.equal(r.known, 3);
+  assert.equal(r.value, 1);
+  // 連鎖 2 次不給：+3 → 0
+  assert.equal(ruleFromObservation(feat({ ex1: 1, chain2: 1 }), 3, DEFAULT_PARAMS, CONF).value, 0);
 });
 
-test('從畫面學習：寶箱 Lv4 +250 不會被上限截掉', () => {
-  const x = new Array(STEP_KEYS.length).fill(0);
-  x[STEP_KEYS.indexOf('chest4')] = 1;
-  const fit = fitStepParams([{ x, y: 250 }, { x, y: 250 }], DEFAULT_PARAMS);
-  assert.equal(fit.chest4, 250);
+test('規則：除不盡、比已確認的還少 → 沒有建議值；兩條都沒確認 → 分不開', () => {
+  const odd = ruleFromObservation(feat({ ex2: 2 }), 9, DEFAULT_PARAMS, CONF);
+  assert.equal(odd.kind, 'one'); assert.equal(odd.value, null); assert.equal(odd.rest, 9);
+  const less = ruleFromObservation(feat({ ex1: 2, ex0: 1 }), 4, DEFAULT_PARAMS, CONF);
+  assert.equal(less.value, null); assert.equal(less.rest, -2);
+  const many = ruleFromObservation(feat({ ex0: 1, chain2: 1 }), 2, DEFAULT_PARAMS, CONF);
+  assert.deepEqual(many.keys, ['ex0', 'chain2']);
+});
+
+test('規則：寶箱 Lv4 +250 照算，確認後預計步數就照新的數字', () => {
+  const conf = ['ex1'];
+  const r = ruleFromObservation(feat({ chest4: 1 }), 250, DEFAULT_PARAMS, conf);
+  assert.equal(r.value, 250);
+  assert.equal(predictExtra(feat({ ex2: 2 }), { ...DEFAULT_PARAMS, ex2: 6 }), 12);
 });
 
 console.log(`\n${pass} 項通過`);
