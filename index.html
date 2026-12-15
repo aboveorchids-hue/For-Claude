@@ -33,7 +33,7 @@
         <li>第一次會請你<b>校正棋盤</b>：把框線對齊 6×6 的格子。</li>
         <li>接著<b>標記道具</b>：長得一樣的格子會分成一組，每組選一次是什麼就好。</li>
         <li>之後畫面一停下來，這裡就會顯示最好的下一步。認錯的格子直接點它改正。</li>
-        <li>剩餘步數填一次就好，之後每走一步會自動更新；在「上一步」卡片點實際加了幾步，網頁會學起來。</li>
+        <li>剩餘步數會直接讀遊戲畫面左上角的數字（第一次請你教一次是幾）；每走一步加了幾步也會自動學起來。</li>
       </ol>
     </div>
 
@@ -43,6 +43,18 @@
         <div id="adviceDetail" class="advice-detail"></div>
         <div id="advicePlan" class="advice-plan"></div>
       </div>
+    </div>
+
+    <div id="askCard" class="card movecard askcard" hidden>
+      <div class="mv-head">
+        <span id="askTitle" class="mv-title"></span>
+        <button id="askCalib" class="mv-undo">調整步數框</button>
+      </div>
+      <div class="ask-row">
+        <canvas id="askCanvas" class="step-canvas" aria-label="步數框的畫面"></canvas>
+        <div id="askDetail" class="mv-detail"></div>
+      </div>
+      <div id="askBtns" class="mv-btns"></div>
     </div>
 
     <div id="moveCard" class="card movecard" hidden>
@@ -94,16 +106,23 @@
   <section id="viewCalib" class="view" hidden>
     <div class="card">
       <h2>校正棋盤</h2>
-      <p class="hint">拖曳兩個圓點，讓綠色格線剛好對齊 6×6 棋盤：左上圓點放在第一格的左上角，右下圓點放在最後一格的右下角。點畫面任何地方，會把最近的圓點移過去。</p>
+      <p class="hint">拖曳兩個紅色圓點，讓綠色格線剛好對齊 6×6 棋盤：左上圓點放在第一格的左上角，右下圓點放在最後一格的右下角。點畫面任何地方，會把最近的圓點移過去。</p>
+      <p class="hint">黃色虛線框是<b>步數框</b>，要框住遊戲左上角綠色箭頭旁的步數（不要框到綠色箭頭和右邊的太陽月亮圖示）。它會跟著棋盤自動移動，位置不對時拖兩個黃色圓點調整。</p>
       <div class="calib-wrap"><canvas id="calibCanvas" class="calib-canvas"></canvas></div>
+      <div id="calibStep" class="calib-step">
+        <canvas id="calibStepCanvas" class="step-canvas" aria-label="步數框的畫面"></canvas>
+        <span id="calibStepText" class="muted"></span>
+      </div>
       <div class="row wrap">
         <button id="calibZoom">放大到棋盤</button>
         <button id="calibRefresh">重新抓畫面</button>
         <span class="spacer"></span>
         <span class="nudge-label">微調</span>
         <select id="nudgeWhich" aria-label="要微調的圓點">
-          <option value="tl">左上</option>
-          <option value="br">右下</option>
+          <option value="tl">棋盤左上</option>
+          <option value="br">棋盤右下</option>
+          <option value="stl">步數框左上</option>
+          <option value="sbr">步數框右下</option>
         </select>
         <button class="nudge" data-dx="-1" data-dy="0" aria-label="左移">←</button>
         <button class="nudge" data-dx="0" data-dy="-1" aria-label="上移">↑</button>
@@ -144,11 +163,13 @@
       <div id="settingsForm" class="settings-form"></div>
       <h3>學習資料</h3>
       <p class="hint" id="sampleInfo"></p>
+      <p class="hint" id="digitInfo"></p>
       <p class="hint" id="stepLogInfo"></p>
       <div class="row wrap">
         <button id="exportData">匯出</button>
         <button id="importData">匯入</button>
         <button id="clearSamples" class="danger">清除道具樣本</button>
+        <button id="clearDigits" class="danger">清除步數數字</button>
         <button id="clearStepLog" class="danger">清除步數紀錄</button>
         <button id="resetSettings">設定恢復預設</button>
       </div>

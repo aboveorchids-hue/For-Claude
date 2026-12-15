@@ -95,6 +95,13 @@ main { padding: 0 14px 24px; display: flex; flex-direction: column; gap: 12px; }
 .advice.idle { border-color: var(--line); }
 .advice.idle .advice-title { font-size: 18px; }
 
+/* 教我看步數 */
+.askcard { border: 2px solid var(--warn); }
+.ask-row { display: flex; align-items: center; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
+.step-canvas { border-radius: 8px; background: #000; flex: none; }
+.calib-step { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+.calib-step[hidden] { display: none; }
+
 /* 上一步 */
 .movecard { padding: 12px 14px; }
 .mv-head { display: flex; align-items: center; gap: 8px; }

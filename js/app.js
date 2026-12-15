@@ -4,6 +4,7 @@ import {
 } from './types.js';
 import { solve, findGroups, actionKey, DEFAULT_PARAMS } from './solver.js';
 import { detectMove, fitStepParams, STEP_KEYS } from './learn.js';
+import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
   boardFeatureSets, augmentedFeatures, classify, cluster, packFeature, unpackFeature, FEAT_LEN,
   boardMedian, gainsFromMedian, lightingChange,
@@ -14,11 +15,15 @@ const STORE = 'm3helper.v1';
 const MAX_SAMPLES_PER_TYPE = 60;
 const MAX_STEP_LOG = 300;
 const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest'];
+const MAX_DIGIT_SAMPLES = 12;          // 每個數字最多留幾筆字型樣本
+const CONFIRMED_STEP_KEYS = new Set(['ex1', 'chest1']); // 錄影和使用者已確認的步數規則
 const BOARD_MARGIN = 20; // 棋盤圖左邊、上面留給座標文字的寬度（CSS px）
 
 const DEFAULT_SETTINGS = {
   ...DEFAULT_PARAMS,
   scanMs: 700,
+  readSteps: true,
+  dawnSteps: 5,
   maxDist: 0.25,
   unsureMargin: 1.12,
   showLabels: true,
@@ -28,7 +33,10 @@ const SETTING_DEFS = [
   { section: '搜尋' },
   { key: 'depth', label: '往後看幾步', min: 1, max: 4, step: 1, desc: '越多越周到，但越慢；3 通常就夠了' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
-  { section: '額外步數（回報「實際加了幾步」會自動學習）' },
+  { section: '剩餘步數' },
+  { key: 'readSteps', label: '讀遊戲畫面左上角的步數', type: 'bool', desc: '步數框的位置在「校正棋盤」調整' },
+  { key: 'dawnSteps', label: '天亮時的步數', min: 0, max: 99, step: 1, desc: '步數歸零進入黑夜，天亮時刷新成這個數' },
+  { section: '額外步數（會從畫面上的步數或你的回報自動學習）' },
   { key: 'ex0', label: '合成蛋（Lv0）每多 1 個給的步數', min: 0, max: 20, step: 1, desc: '額外步數 =（合成數 − 3）× 這個數，等級看被合成的道具；只合 3 個不給' },
   { key: 'ex1', label: '合成 Lv1 每多 1 個給的步數', min: 0, max: 20, step: 1, desc: '錄影實測是 3（4 個葉芽 +3、5 個火團 +6）' },
   { key: 'ex2', label: '合成 Lv2 每多 1 個給的步數', min: 0, max: 20, step: 1 },
@@ -82,6 +90,12 @@ const S = {
   stepLog: [],           // 使用者回報的步數 {id, x, y, w}
   dark: null,            // 棋盤被蓋住的期間 {since, steps}
   note: null,            // 'newday' | 'check'
+  // 讀畫面上的步數
+  stepRect: null,        // 步數框（正規化，null = 跟著棋盤位置自動算）
+  digits: [],            // 學過的數字字型 {d, f}
+  ocr: { key: '', sig: '', n: 0, rd: null },  // 最近一次讀到的結果和連續相同的次數
+  ask: null,             // 正在問使用者畫面上的步數 {key, kind, glyphs, sugg, R, img}
+  learnMsg: '',
 };
 
 const frame = document.createElement('canvas');
@@ -103,6 +117,10 @@ function load() {
     }
     if (d.icons) S.icons = d.icons;
     if (Array.isArray(d.refMedian)) S.refMedian = d.refMedian;
+    if (d.stepRect) S.stepRect = d.stepRect;
+    if (Array.isArray(d.digits)) {
+      S.digits = d.digits.map((t) => ({ d: t.d, f: unpackFeature(t.f), h: t.h })).filter((t) => t.f.length === GLYPH_LEN);
+    }
     if (Array.isArray(d.stepLog)) {
       S.stepLog = d.stepLog.filter((o) => Array.isArray(o.x) && o.x.length === STEP_KEYS.length && Number.isFinite(o.y));
     }
@@ -121,6 +139,8 @@ function serialize() {
     icons: S.icons,
     refMedian: S.refMedian,
     stepLog: S.stepLog,
+    stepRect: S.stepRect,
+    digits: S.digits.map((t) => ({ d: t.d, f: packFeature(t.f), h: Math.round(t.h * 1000) / 1000 })),
   });
 }
 
@@ -348,11 +368,15 @@ function scanOnce(force) {
     return;
   }
   if (key !== S.trackedKey) { S.trackedKey = key; trackMove(codes); }
+  stepReading(key, force);
   const solveKey = key + '#' + gameKey();
   S.cur = { ...snap, feats, cls, codes };
   if (force || solveKey !== S.solvedKey) {
     S.solvedKey = solveKey;
     runSolve();
+  } else {
+    // 步數讀到了、要問使用者之類的變化，不一定會重算建議，但卡片要更新
+    renderAsk(); renderMove(); renderGame();
   }
   setStatus(unknownN ? `已辨識（${unknownN} 格看不清楚）` : '已辨識，畫面穩定', unknownN ? 'warn' : 'ok');
 }
@@ -383,12 +407,19 @@ function reclassifyCurrent() {
 function trackMove(codes) {
   if (findGroups(codes).length) return; // 盤面上還有沒消掉的三連：合成動畫還沒結束
   const prev = S.prevStable;
-  S.prevStable = { codes: Array.from(codes) };
+  S.prevStable = { codes: Array.from(codes), key: codes.join(','), steps: null };
   if (!prev) return;
   const hint = S.results.map((r) => actionKey(r.action)); // 上一次的建議，平手時優先
   const det = detectMove(prev.codes, codes, gameCtx(), S.settings, hint);
-  if (det.kind === 'same' || det.kind === 'noise') return;
-  const lm = { id: Date.now(), from: prev.codes, toKey: codes.join(','), hint, det, reported: null };
+  if (det.kind === 'same' || det.kind === 'noise') {
+    if (prev.steps != null) S.prevStable.steps = prev.steps;
+    return;
+  }
+  const lm = {
+    id: Date.now(), from: prev.codes, toKey: codes.join(','), hint, det, reported: null,
+    stepsBefore: prev.steps,           // 上一個盤面時畫面上的步數（讀得到的話）
+    certain: isCertain(det),           // 預計的額外步數只用到已確認的規則
+  };
   applyMoveEffects(lm);
   S.lastMove = lm;
   S.note = null;
@@ -433,13 +464,14 @@ function retrack(oldKey, codes) {
     trackMove(codes);
     return;
   }
-  S.prevStable = { codes: Array.from(codes) };
+  S.prevStable = { codes: Array.from(codes), key: codes.join(','), steps: S.prevStable.steps };
   const lm = S.lastMove;
   if (!lm || lm.reported != null || lm.toKey !== oldKey) return;
   revertMoveEffects(lm);
   const det = detectMove(lm.from, codes, gameCtx(), S.settings, lm.hint);
   if (det.kind === 'move' || det.kind === 'unknown') {
     lm.det = det;
+    lm.certain = isCertain(det);
     lm.toKey = codes.join(',');
     applyMoveEffects(lm);
   } else {
@@ -460,14 +492,29 @@ function reportExtra(v) {
     lm.applied = v;
   }
   lm.reported = v;
-  S.stepLog = S.stepLog.filter((o) => o.id !== lm.id);
-  S.stepLog.push({ id: lm.id, x: lm.det.x, y: v, w: lm.det.mis ? 0.5 : 1 });
-  if (S.stepLog.length > MAX_STEP_LOG) S.stepLog.splice(0, S.stepLog.length - MAX_STEP_LOG);
+  lm.manual = true;
+  logObservation(lm, v);
   const changed = relearn();
   save();
   S.solvedKey = '';
   if (S.cur && S.cur.codes) runSolve(); else renderAll();
   setStatus(changed.length ? `學到了：${changed.join('、')}` : `已記錄：實際 +${v} 步`, 'ok');
+}
+
+function logObservation(lm, y) {
+  S.stepLog = S.stepLog.filter((o) => o.id !== lm.id);
+  S.stepLog.push({ id: lm.id, x: lm.det.x, y, w: lm.det.mis ? 0.5 : 1 });
+  if (S.stepLog.length > MAX_STEP_LOG) S.stepLog.splice(0, S.stepLog.length - MAX_STEP_LOG);
+}
+
+// 這一步的預計額外步數是不是只用到已確認的規則（例如沒合成、Lv1 合成、寶箱 Lv1）
+function isCertain(det) {
+  if (det.kind !== 'move') return false;
+  return det.x.every((v, k) => {
+    if (!v) return true;
+    const key = STEP_KEYS[k];
+    return CONFIRMED_STEP_KEYS.has(key) || S.stepLog.filter((o) => o.x[k]).length >= 2;
+  });
 }
 
 function relearn() {
@@ -495,12 +542,13 @@ function undoMove() {
   setStatus('已撤銷上一步的自動更新');
 }
 
-// 棋盤又看得到了：如果步數已經用完，代表過了一晚，請使用者填新的一天的步數
+// 棋盤又看得到了：如果步數已經用完，代表過了一晚，天亮時步數刷新（預設 5 步）
 function afterDark() {
   const d = S.dark;
   S.dark = null;
   if (d.steps != null && d.steps <= 0) {
-    S.game.stepsLeft = null;
+    const ds = Math.round(Number(S.settings.dawnSteps));
+    S.game.stepsLeft = ds > 0 ? ds : null;
     S.prevStable = null; S.trackedKey = '';
     S.lastMove = null;
     S.note = 'newday';
@@ -517,6 +565,107 @@ function stepsEditedByHand() {
     if (S.lastMove.effects) S.lastMove.effects.steps = 0;
   }
   if (S.game.stepsLeft != null) S.note = null;
+}
+
+// ---------- 讀畫面上的步數 ----------
+function stepRectPx() {
+  const sr = S.stepRect;
+  if (sr && Math.abs(sr.ar - frame.width / frame.height) <= 0.02) {
+    return { x: sr.x * frame.width, y: sr.y * frame.height, w: sr.w * frame.width, h: sr.h * frame.height };
+  }
+  if (!S.rect || aspectChanged()) return null;
+  return stepRectFromBoard(rectPx());
+}
+
+function grabStepImage(r = stepRectPx()) {
+  if (!r || !hasFrame) return null;
+  const x = Math.max(0, Math.round(r.x)), y = Math.max(0, Math.round(r.y));
+  const w = Math.min(frame.width - x, Math.round(r.w)), h = Math.min(frame.height - y, Math.round(r.h));
+  if (w < 8 || h < 6) return null;
+  return fctx.getImageData(x, y, w, h);
+}
+
+// 每次盤面穩定時讀一次。同一個數字連續讀到 2 次才採用（圖片 1 次）；
+// 跟推算不一樣時再多等一次，避免讀到「+3」動畫途中的數字。
+function stepReading(key, force) {
+  const o = S.ocr;
+  if (!S.settings.readSteps) { o.rd = null; return; }
+  const img = grabStepImage();
+  if (!img) { o.rd = null; return; }
+  const rd = readCounter(img, S.digits);
+  rd.img = img;
+  const sig = !rd.usable ? 'x' : rd.value != null ? 'v' + rd.value : 'u' + rd.glyphs.length;
+  if (o.key === key && o.sig === sig) o.n++; else { o.key = key; o.sig = sig; o.n = 1; }
+  o.rd = rd;
+  if (!rd.usable || o.n < (force ? 1 : 2)) return;
+  if (rd.value == null) { setAsk(rd, key, 'unknown'); return; }
+  const E = S.game.stepsLeft, R = rd.value;
+  if (E == null || R === E) { acceptSteps(R, key, rd); return; }
+  if (!force && o.n < 3) return;
+  const lm = S.lastMove && S.lastMove.toKey === key ? S.lastMove : null;
+  // 推算很有把握卻跟畫面不同：比較可能是數字認錯（例如沒看過的 8 被當成 6），問一下
+  if (lm && lm.certain && !lm.manual && lm.auto == null) setAsk(rd, key, 'conflict', [R, E]);
+  else acceptSteps(R, key, rd);
+}
+
+function setAsk(rd, key, kind, opts = []) {
+  const E = S.game.stepsLeft;
+  const sugg = [...opts];
+  if (kind === 'unknown' && E != null && String(E).length === rd.glyphs.length) sugg.push(E);
+  S.ask = { key, kind, glyphs: rd.glyphs, sugg: [...new Set(sugg)], R: rd.value, E, img: rd.img };
+}
+
+// 採用畫面上的步數 R（屬於盤面 key）
+function acceptSteps(R, key, rd) {
+  const g = S.game;
+  let dirty = false;
+  if (S.ask && S.ask.key === key) S.ask = null;
+  if (rd && R === g.stepsLeft && addDigitSamples(rd.glyphs, R, 0.01)) dirty = true; // 兩邊都對得上：多學一筆字型
+  if (g.stepsLeft !== R) { g.stepsLeft = R; dirty = true; }
+  const lm = S.lastMove && S.lastMove.toKey === key ? S.lastMove : null;
+  if (lm && lm.applied != null) { lm.applied = null; if (lm.effects) lm.effects.steps = 0; } // 剩餘步數以畫面為準
+  if (S.prevStable && S.prevStable.key === key && S.prevStable.steps !== R) { S.prevStable.steps = R; }
+  if (lm && lm.det.kind === 'move' && lm.stepsBefore != null && !lm.manual) {
+    const actual = R - lm.stepsBefore + lm.det.cost;
+    if (actual >= 0 && actual <= 60 && lm.auto !== actual) {
+      lm.auto = actual; lm.reported = actual; lm.stepsAfter = R;
+      logObservation(lm, actual);
+      const changed = relearn();
+      S.learnMsg = changed.length ? `學到了：${changed.join('、')}` : '';
+      dirty = true;
+    }
+  }
+  if (dirty) save();
+}
+
+// 用已知的數字標記切出來的字，加進字型樣本。minNew：跟同一個數字現有樣本差多少以上才存
+function addDigitSamples(glyphs, value, minNew = 0) {
+  const add = labelGlyphs(glyphs, value);
+  let n = 0;
+  for (const t of add) {
+    let near = Infinity;
+    for (const s of S.digits) if (s.d === t.d) near = Math.min(near, glyphDistance(s.f, t.f));
+    if (near <= minNew) continue;
+    S.digits.push(t); n++;
+    const same = S.digits.filter((s) => s.d === t.d);
+    if (same.length > MAX_DIGIT_SAMPLES) S.digits.splice(S.digits.indexOf(same[0]), 1);
+  }
+  return n;
+}
+
+// 使用者回答「畫面上的步數是幾」
+function answerAsk(v) {
+  const a = S.ask;
+  if (!a || !Number.isFinite(v) || v < 0) return;
+  const n = addDigitSamples(a.glyphs, v, 0);
+  S.ask = null;
+  S.learnMsg = '';
+  acceptSteps(v, a.key, null);
+  save();
+  S.solvedKey = '';
+  if (S.cur && S.cur.codes) runSolve(); else renderAll();
+  if (n) setStatus(`記住了：畫面上的 ${v}`, 'ok');
+  else setStatus(`已設定剩餘步數 ${v}（框裡的字數跟位數不同，沒有學字型）`, 'warn');
 }
 
 // ---------- 文字說明 ----------
@@ -569,6 +718,7 @@ function detailText(r) {
 // ---------- 畫面 ----------
 function renderAll() {
   renderAdvice();
+  renderAsk();
   renderMove();
   renderBoard();
   renderGame();
@@ -576,32 +726,80 @@ function renderAll() {
 
 const EXTRA_CHOICES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
+// 內容沒變就不要重畫按鈕，免得剛好按下去的按鈕被換掉、點擊沒反應
+function setButtonsIn(box, sig, list) {
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.innerHTML = '';
+  for (const { v, cls, text } of list) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'mv-btn' + (cls ? ' ' + cls : '');
+    b.dataset.v = String(v);
+    b.textContent = text;
+    box.appendChild(b);
+  }
+}
+
+// 「教我看步數」：認不得畫面上的數字，或跟推算對不上時
+function renderAsk() {
+  const card = $('askCard');
+  const a = S.ask;
+  if (!a || S.view !== 'main' || (S.cur && S.cur.dark)) { card.hidden = true; return; }
+  card.hidden = false;
+  if (a.kind === 'conflict') {
+    $('askTitle').textContent = '畫面上的步數是？';
+    $('askDetail').textContent = `我讀到 ${a.R}，但照上一步推算應該是 ${a.E}。請點畫面左上角真正的數字，我會記住它的樣子。`;
+  } else {
+    $('askTitle').textContent = '教我看步數';
+    $('askDetail').textContent = '步數框裡有我還不認得的數字。遊戲畫面左上角現在是幾步？點一次就會記住，之後自動讀。'
+      + (a.sugg.length ? `（照推算應該是 ${a.sugg[0]}）` : '');
+  }
+  // 步數框的小圖，紅框是切出來的字
+  const cv = $('askCanvas');
+  if (a.img && cv.dataset.key !== a.key + a.kind + a.glyphs.length) {
+    cv.dataset.key = a.key + a.kind + a.glyphs.length;
+    drawStepPreview(cv, a.img, a.glyphs, 56);
+  }
+  const n = a.glyphs.length;
+  let nums = n === 1 ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] : n === 2 ? [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] : [];
+  for (const v of a.sugg) if (!nums.includes(v)) nums.push(v);
+  nums.sort((x, y) => x - y);
+  const list = nums.map((v) => ({ v, text: String(v), cls: a.sugg.includes(v) ? 'pred' : '' }));
+  list.push({ v: 'more', text: '其他…', cls: '' });
+  setButtonsIn($('askBtns'), [a.key, a.kind, n, a.sugg.join(',')].join('|'), list);
+}
+
+function drawStepPreview(cv, img, glyphs, cssH) {
+  const tmp = document.createElement('canvas');
+  tmp.width = img.width; tmp.height = img.height;
+  tmp.getContext('2d').putImageData(img, 0, 0);
+  const s = cssH / img.height;
+  const dpr = window.devicePixelRatio || 1;
+  cv.style.width = img.width * s + 'px'; cv.style.height = cssH + 'px';
+  cv.width = Math.round(img.width * s * dpr); cv.height = Math.round(cssH * dpr);
+  const g = cv.getContext('2d');
+  g.setTransform(dpr * s, 0, 0, dpr * s, 0, 0);
+  g.drawImage(tmp, 0, 0);
+  g.strokeStyle = '#ff3d6e'; g.lineWidth = 1.5 / s;
+  for (const b of glyphs || []) g.strokeRect(b.x0 - 1, b.y0 - 1, b.x1 - b.x0 + 3, b.y1 - b.y0 + 3);
+}
+
 function renderMove() {
   const card = $('moveCard');
   const lm = S.lastMove;
   const btns = $('mvBtns');
-  const setButtons = (sig, list) => {
-    // 內容沒變就不要重畫，免得剛好按下去的按鈕被換掉、點擊沒反應
-    if (btns.dataset.sig === sig) return;
-    btns.dataset.sig = sig;
-    btns.innerHTML = '';
-    for (const { v, cls, text } of list) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'mv-btn' + (cls ? ' ' + cls : '');
-      b.dataset.v = String(v);
-      b.textContent = text;
-      btns.appendChild(b);
-    }
-  };
+  const setButtons = (sig, list) => setButtonsIn(btns, sig, list);
   $('mvUndo').hidden = true;
   $('mvAsk').textContent = '';
   if (!lm || lm.det.kind !== 'move') setButtons('', []);
   if (!lm) {
     if (S.note === 'newday') {
       card.hidden = false;
-      $('mvTitle').textContent = '新的一天';
-      $('mvDetail').textContent = '昨天的步數用完了。請在下面填今天的剩餘步數，之後每走一步會自動更新。';
+      $('mvTitle').textContent = '天亮了';
+      $('mvDetail').textContent = S.game.stepsLeft != null
+        ? `步數刷新成 ${S.game.stepsLeft} 步` + (S.settings.readSteps ? '；畫面上的數字不一樣時，會以畫面為準。' : '；不對的話可以在下面修改。')
+        : '昨天的步數用完了。請在下面填今天的剩餘步數，之後每走一步會自動更新。';
     } else if (S.note === 'check') {
       card.hidden = false;
       $('mvTitle').textContent = '棋盤剛剛被蓋住一陣子';
@@ -625,9 +823,20 @@ function renderMove() {
   if (merges.length) parts.push('合成 ' + describeMerges(merges));
   parts.push(`預計 +${d.extra} 步` + (d.cost ? '' : '（不扣步數）'));
   const g = S.game;
-  if (g.stepsLeft == null) parts.push('填了剩餘步數就會自動追蹤');
+  const auto = lm.auto != null && !lm.manual;
+  if (auto) parts.push(`實際 +${lm.auto} 步（畫面 ${lm.stepsBefore} → ${lm.stepsAfter}）`);
+  else if (g.stepsLeft == null) parts.push('填了剩餘步數就會自動追蹤');
   else if (lm.applied != null) parts.push(`剩 ${g.stepsLeft} 步`);
   $('mvDetail').textContent = parts.join('，');
+  const waiting = !auto && !lm.manual && lm.stepsBefore != null && S.settings.readSteps;
+  if ((auto || waiting) && !lm.showManual) {
+    // 讀得到畫面上的步數：自動學，不用點
+    $('mvAsk').textContent = waiting
+      ? '等畫面上的步數停下來…'
+      : (lm.auto === d.extra ? '跟預計一樣，已自動記錄' : '跟預計不同，已自動學起來') + (S.learnMsg ? `。${S.learnMsg}` : '');
+    setButtons('fix|' + (waiting ? 'w' : 'a'), [{ v: 'fix', text: waiting ? '自己填' : '讀錯了？', cls: '' }]);
+    return;
+  }
   $('mvAsk').textContent = lm.reported == null
     ? '實際加了幾步？點一下就會學起來'
     : `已記錄：實際 +${lm.reported} 步` + (lm.reported === d.extra ? '，跟預計一樣' : `（預計 +${d.extra}）`) + '。點別的數字可以改';
@@ -840,7 +1049,11 @@ function renderGame() {
   if (document.activeElement !== si || si.value === si.dataset.shown) si.value = want;
   si.dataset.shown = want;
   si.classList.toggle('need', S.note === 'newday' && gm.stepsLeft == null);
-  $('stepsNote').textContent = gm.stepsLeft == null ? '填一次，之後每步自動更新' : '自動追蹤中';
+  const rd = S.settings.readSteps ? S.ocr.rd : null;
+  const fromScreen = rd && rd.value != null && rd.value === gm.stepsLeft;
+  $('stepsNote').textContent = fromScreen ? '讀自遊戲畫面'
+    : rd && !rd.glyphs.length ? '步數框裡找不到數字（到「校正棋盤」調整黃色框）'
+      : gm.stepsLeft == null ? '填一次，之後每步自動更新' : '自動追蹤中';
 }
 
 function onGameChange() {
@@ -954,7 +1167,10 @@ function openCalib() {
     const s = Math.min(W, H) * 0.5;
     rect = { x: (W - s) / 2, y: (H - s) / 2, w: s, h: s };
   }
-  S.cal = { rect, view: { x: 0, y: 0, w: W, h: H }, drag: null, zoomed: false };
+  const sr = S.stepRect && Math.abs(S.stepRect.ar - W / H) <= 0.02
+    ? { x: S.stepRect.x * W, y: S.stepRect.y * H, w: S.stepRect.w * W, h: S.stepRect.h * H } : null;
+  // 步數框沒動過時跟著棋盤位置自動算
+  S.cal = { rect, step: sr, stepAuto: !sr, view: { x: 0, y: 0, w: W, h: H }, drag: null, zoomed: false };
   $('calibZoom').textContent = '放大到棋盤';
   show('calib');
   setStatus('校正棋盤');
@@ -968,6 +1184,18 @@ function calibGeom() {
   const maxH = window.innerHeight * 0.68;
   if (cssW * (v.h / v.w) > maxH) cssW = maxH * (v.w / v.h);
   return { cssW, cssH: cssW * (v.h / v.w), s: cssW / v.w };
+}
+
+function calStep() {
+  return S.cal.stepAuto ? stepRectFromBoard(S.cal.rect) : S.cal.step;
+}
+
+function calHandles() {
+  const r = S.cal.rect, st = calStep();
+  return {
+    tl: { x: r.x, y: r.y }, br: { x: r.x + r.w, y: r.y + r.h },
+    stl: { x: st.x, y: st.y }, sbr: { x: st.x + st.w, y: st.y + st.h },
+  };
 }
 
 function renderCalib() {
@@ -996,6 +1224,37 @@ function renderCalib() {
     g.fillStyle = 'rgba(255,61,110,0.85)'; g.fill();
     g.lineWidth = 3; g.strokeStyle = '#fff'; g.stroke();
   }
+  // 步數框（黃色）
+  const st = calStep();
+  g.save();
+  g.strokeStyle = '#ffd400'; g.lineWidth = 2; g.setLineDash([6, 4]);
+  g.strokeRect(X(st.x), Y(st.y), X(st.x + st.w) - X(st.x), Y(st.y + st.h) - Y(st.y));
+  g.setLineDash([]);
+  g.font = '700 12px -apple-system, sans-serif'; g.textBaseline = 'bottom'; g.textAlign = 'left';
+  g.fillStyle = '#ffd400';
+  g.fillText('步數', X(st.x), Y(st.y) - 3);
+  for (const [hx, hy] of [[st.x, st.y], [st.x + st.w, st.y + st.h]]) {
+    g.beginPath(); g.arc(X(hx), Y(hy), 8, 0, Math.PI * 2);
+    g.fillStyle = 'rgba(255,212,0,0.9)'; g.fill();
+    g.lineWidth = 2; g.strokeStyle = '#fff'; g.stroke();
+  }
+  g.restore();
+  renderCalibStep(st);
+}
+
+// 校正畫面下方：步數框的小圖和讀到的結果，方便對準
+function renderCalibStep(st) {
+  const img = grabStepImage(st);
+  const txt = $('calibStepText');
+  if (!S.settings.readSteps) { $('calibStep').hidden = true; return; }
+  $('calibStep').hidden = false;
+  if (!img) { txt.textContent = '步數框太小或超出畫面'; return; }
+  const rd = readCounter(img, S.digits);
+  drawStepPreview($('calibStepCanvas'), img, rd.glyphs, 48);
+  if (!rd.glyphs.length) txt.textContent = '框裡找不到數字：把黃色框拖到遊戲左上角綠色箭頭旁的步數上';
+  else if (!rd.usable) txt.textContent = '看不清楚（可能被提示蓋住，或框住了別的東西）';
+  else if (rd.value != null) txt.textContent = `讀到 ${rd.value} 步`;
+  else txt.textContent = `找到 ${rd.glyphs.length} 個字；回主畫面後會請你教一次是幾`;
 }
 
 function calibPoint(ev) {
@@ -1006,6 +1265,18 @@ function calibPoint(ev) {
 }
 
 function setCorner(which, x, y) {
+  if (which === 'stl' || which === 'sbr') {
+    const st = calStep();
+    S.cal.stepAuto = false;
+    const min = Math.max(8, Math.min(frame.width, frame.height) * 0.01);
+    let x0 = st.x, y0 = st.y, x1 = st.x + st.w, y1 = st.y + st.h;
+    if (which === 'stl') { x0 = Math.min(x, x1 - min); y0 = Math.min(y, y1 - min); }
+    else { x1 = Math.max(x, x0 + min); y1 = Math.max(y, y0 + min); }
+    x0 = Math.max(0, x0); y0 = Math.max(0, y0);
+    x1 = Math.min(frame.width, x1); y1 = Math.min(frame.height, y1);
+    S.cal.step = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    return;
+  }
   const r = S.cal.rect;
   const minSize = Math.min(frame.width, frame.height) * 0.05;
   let x0 = r.x, y0 = r.y, x1 = r.x + r.w, y1 = r.y + r.h;
@@ -1020,12 +1291,15 @@ function onCalibDown(ev) {
   if (!S.cal) return;
   ev.preventDefault();
   const p = calibPoint(ev);
-  const r = S.cal.rect;
-  const dTL = Math.hypot(p.x - r.x, p.y - r.y) * p.s;
-  const dBR = Math.hypot(p.x - (r.x + r.w), p.y - (r.y + r.h)) * p.s;
-  const which = dTL <= dBR ? 'tl' : 'br';
-  const near = Math.min(dTL, dBR) < 36;
-  const cr = which === 'tl' ? { x: r.x, y: r.y } : { x: r.x + r.w, y: r.y + r.h };
+  // 找最近的圓點（棋盤的兩個紅點、步數框的兩個黃點）
+  const hs = calHandles();
+  let which = 'tl', dmin = Infinity;
+  for (const [k, h] of Object.entries(hs)) {
+    const d = Math.hypot(p.x - h.x, p.y - h.y) * p.s;
+    if (d < dmin) { dmin = d; which = k; }
+  }
+  const near = dmin < 36;
+  const cr = hs[which];
   S.cal.drag = { which, dx: near ? cr.x - p.x : 0, dy: near ? cr.y - p.y : 0 };
   $('nudgeWhich').value = which;
   setCorner(which, p.x + S.cal.drag.dx, p.y + S.cal.drag.dy);
@@ -1062,15 +1336,22 @@ function calibZoom() {
 function calibNudge(dx, dy) {
   const which = $('nudgeWhich').value;
   const step = Math.max(1, Math.round(frame.width / 900));
-  const r = S.cal.rect;
-  if (which === 'tl') setCorner('tl', r.x + dx * step, r.y + dy * step);
-  else setCorner('br', r.x + r.w + dx * step, r.y + r.h + dy * step);
+  const h = calHandles()[which];
+  setCorner(which, h.x + dx * step, h.y + dy * step);
   renderCalib();
 }
 
 function calibDone() {
   const r = S.cal.rect;
-  S.rect = { x: r.x / frame.width, y: r.y / frame.height, w: r.w / frame.width, h: r.h / frame.height, ar: frame.width / frame.height };
+  const W = frame.width, H = frame.height;
+  S.rect = { x: r.x / W, y: r.y / H, w: r.w / W, h: r.h / H, ar: W / H };
+  const st = S.cal.step;
+  const newStep = S.cal.stepAuto || !st ? null : { x: st.x / W, y: st.y / H, w: st.w / W, h: st.h / H, ar: W / H };
+  // 步數框大小變了，字高比例就不能比了（字型樣本照用）
+  if (JSON.stringify(newStep) !== JSON.stringify(S.stepRect)) for (const t of S.digits) t.h = 0;
+  S.stepRect = newStep;
+  S.ocr = { key: '', sig: '', n: 0, rd: null };
+  S.ask = null;
   S.cal = null;
   S.lastKey = ''; S.solvedKey = '';
   S.prevStable = null; S.trackedKey = '';
@@ -1238,6 +1519,10 @@ function renderSettings() {
   $('sampleInfo').textContent = S.samples.length
     ? `已學會 ${counts.size} 種道具，共 ${S.samples.length} 筆樣本。資料只存在這台裝置的瀏覽器裡。`
     : '還沒有學習資料。';
+  const ds = [...new Set(S.digits.map((t) => t.d))].sort((a, b) => a - b);
+  $('digitInfo').textContent = ds.length
+    ? `已學會畫面上的數字：${ds.join(' ')}（共 ${S.digits.length} 筆樣本）。`
+    : '還沒學過畫面上的數字；第一次讀步數時會請你教一次。';
   $('stepLogInfo').textContent = S.stepLog.length
     ? `已回報 ${S.stepLog.length} 次「實際加了幾步」，上面的額外步數就是從這些回報學來的。`
     : '還沒有回報過步數。每走一步後，在「上一步」卡片點實際加了幾步，就會學起來。';
@@ -1292,6 +1577,10 @@ function bind() {
     if (!confirm('確定要清除所有學過的道具樣本嗎？')) return;
     S.samples = []; S.icons = {}; S.refMedian = null; save(); renderSettings();
   });
+  $('clearDigits').addEventListener('click', () => {
+    if (!confirm('確定要清除學過的步數數字嗎？之後會重新請你教。')) return;
+    S.digits = []; S.ask = null; save(); renderSettings();
+  });
   $('clearStepLog').addEventListener('click', () => {
     if (!confirm('確定要清除所有步數回報紀錄嗎？額外步數會恢復預設值。')) return;
     S.stepLog = [];
@@ -1342,7 +1631,16 @@ function bind() {
     const v = si.value.trim();
     // 失去焦點時瀏覽器可能送出沒有實際修改的 change（例如自動追蹤已經更新過數字），忽略
     if (v === si.dataset.shown) return;
-    S.game.stepsLeft = v === '' ? null : Math.max(0, Math.round(Number(v)) || 0);
+    const n = v === '' ? null : Math.max(0, Math.round(Number(v)) || 0);
+    const rd = S.ocr.rd;
+    if (n != null && rd && rd.usable && S.ocr.key === S.trackedKey) {
+      // 填的就是畫面上的數字：順便教字型，也用來學上一步加了幾步
+      S.ask = { key: S.ocr.key, kind: 'unknown', glyphs: rd.glyphs, sugg: [], R: rd.value, E: S.game.stepsLeft, img: rd.img };
+      si.blur();
+      answerAsk(n);
+      return;
+    }
+    S.game.stepsLeft = n;
     stepsEditedByHand();
     onGameChange();
   });
@@ -1352,6 +1650,7 @@ function bind() {
     if (!b) return;
     const lm = S.lastMove;
     if (!lm || lm.det.kind !== 'move') return;
+    if (b.dataset.v === 'fix') { lm.showManual = true; renderMove(); return; }
     if (b.dataset.v === 'more') {
       const t = prompt('實際加了幾步？', String(lm.reported ?? lm.det.extra));
       if (t == null) return;
@@ -1362,6 +1661,18 @@ function bind() {
     }
   });
   $('mvUndo').addEventListener('click', undoMove);
+  $('askBtns').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b || !S.ask) return;
+    if (b.dataset.v === 'more') {
+      const t = prompt('遊戲畫面左上角現在是幾步？', S.ask.sugg.length ? String(S.ask.sugg[0]) : '');
+      if (t == null || t.trim() === '') return;
+      answerAsk(Math.round(Number(t)));
+    } else {
+      answerAsk(Number(b.dataset.v));
+    }
+  });
+  $('askCalib').addEventListener('click', openCalib);
 
   let rt = 0;
   window.addEventListener('resize', () => {
@@ -1382,4 +1693,4 @@ renderGame();
 if (S.rect && S.samples.length) setStatus('按「分享螢幕」開始');
 
 // 測試和除錯用
-window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra };
+window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk };
