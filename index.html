@@ -11,6 +11,7 @@
 <body>
 <header class="topbar">
   <h1>三消合成助手</h1>
+  <span id="appVer" class="ver"></span>
   <span id="status" class="status">尚未開始</span>
 </header>
 
@@ -26,6 +27,12 @@
 <main>
   <!-- 主畫面：建議 -->
   <section id="viewMain" class="view">
+    <!-- 伺服器上有新版本時出現（Safari 有時一直用舊的快取） -->
+    <div id="updateBar" class="update-bar" role="status" hidden>
+      <span id="updateText" class="update-text"></span>
+      <button id="updateNow" class="primary">更新</button>
+      <button id="updateLater">稍後</button>
+    </div>
     <div id="onboarding" class="card onboarding">
       <h2>開始使用</h2>
       <ol>

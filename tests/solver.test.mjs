@@ -1,6 +1,6 @@
 // 用錄影裡實際出現過的盤面驗證規則與搜尋。執行：node tests/solver.test.mjs
 import assert from 'node:assert/strict';
-import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, DEFAULT_PARAMS } from '../js/solver.js';
+import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, sameBoard, DEFAULT_PARAMS } from '../js/solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS } from '../js/learn.js';
 import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, cellName } from '../js/types.js';
 
@@ -158,6 +158,51 @@ test('走回走過的盤面只在排名時扣分（多賺的步數照算），�
   for (let i = 1; i < res2.length; i++) assert.ok(res2[i - 1].rank >= res2[i].rank);
   const plain = solve(after, ctx, { timeMs: 20000, depth: 4 });
   assert.deepEqual(plain.map((x) => x.score), plain.map((x) => x.rank), '沒給最近的盤面：不扣分');
+});
+
+// 使用者截圖（12/16 清晨）：剩 4 步、附近沒有能多賺步數的走法；舊版往後看 3 步時一直叫你 E5↔F5 換來換去
+const shotAfter = Int8Array.from([
+  '水滴 水滴 金元寶 寶箱 治療蛋 橘蛋',
+  '水滴 水滴 綠蛋 葉芽 治療蛋 綠蛋',
+  '治療蛋 橘蛋 葉芽 葉芽 水滴 寶箱',
+  '粉靈 水殼 水殼 火團 粉靈 火團',
+  '葉苞 雪靈狐 水龜 小火龍 水殼 雪靈狐',
+  '寶箱2 火團 水龜 寶箱2 綠蛋 火團',
+].flatMap((r) => r.split(' ').map((n) => T[n])));
+const shotBefore = Int8Array.from(shotAfter);
+[shotBefore[at('E5')], shotBefore[at('F5')]] = [shotAfter[at('F5')], shotAfter[at('E5')]];
+
+test('截圖的盤面、往後看 3 步：照建議一直走，不會走回走過的盤面', () => {
+  let b = Int8Array.from(shotBefore), steps = 5;
+  const seen = [b.join(',')];
+  while (steps > 0) {
+    const ctx = { hp: 5, maxHp: 10, stepsLeft: steps };
+    const top = solve(b, { ...ctx, recent: seen.slice(-12) }, { depth: 3 })[0];
+    const r = applyAction(b, top.action, ctx, DEFAULT_PARAMS);
+    if (top.action.type !== 'swap' || r.merges.length) break;
+    assert.ok(!seen.includes(r.board.join(',')), `剩 ${steps} 步：${fmt(top.action)} 走回走過的盤面`);
+    seen.push(r.board.join(',')); b = r.board; steps = r.ctx.stepsLeft;
+  }
+  assert.equal(steps, 0, '走到沒步數');
+});
+
+test('比對走過的盤面時，看不清楚的格子不算差異（但要有夠多格看得清楚）', () => {
+  assert.ok(sameBoard(shotAfter, shotAfter));
+  const blur = Int8Array.from(shotAfter); blur[at('A1')] = UNKNOWN; blur[at('C6')] = UNKNOWN;
+  assert.ok(sameBoard(shotAfter, blur) && sameBoard(blur, shotAfter), '有兩格看不清楚：還是當作同一個盤面');
+  const diff = Int8Array.from(shotAfter); diff[at('A1')] = T.橘蛋;
+  assert.ok(!sameBoard(shotAfter, diff), '看得清楚的格子不一樣：不是同一個盤面');
+  const fog = Int8Array.from(shotAfter, (v, i) => (i < 13 ? UNKNOWN : v));
+  assert.ok(!sameBoard(shotAfter, fog), '看得清楚的格子太少（23 格）：不算');
+  // 換之前那一刻有一格看不清楚（手指按著），換好後看清楚了：換回來還是扣分
+  const ctx = { hp: 5, maxHp: 10, stepsLeft: 4 };
+  const seenBlur = Int8Array.from(shotBefore); seenBlur[at('E5')] = UNKNOWN;
+  for (const recent of [[shotBefore.join(',')], [seenBlur.join(',')]]) {
+    const res = solve(shotAfter, { ...ctx, recent }, { depth: 3 });
+    const back = res.find((x) => x.action.type === 'swap' && pair(x.action) === pair({ a: at('E5'), b: at('F5') }));
+    assert.ok(Math.abs(back.score - back.rank - DEFAULT_PARAMS.undoPenalty) < 1e-9, '換回來扣分');
+    assert.notEqual(pair(res[0].action), pair(back.action), '建議不是換回來');
+  }
 });
 
 test('一層一層加深：時間夠就看滿設定的步數，時間不夠就停在算完的那層', () => {

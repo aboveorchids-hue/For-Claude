@@ -9,6 +9,7 @@ import {
   boardFeatureSets, augmentedFeatures, classify, cluster, packFeature, unpackFeature, FEAT_LEN,
   boardMedian, gainsFromMedian, lightingChange,
 } from './vision.js';
+import { VERSION, FILES } from './version.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
@@ -85,7 +86,7 @@ const S = {
   cal: null, teach: null,
   wakeLock: null,
   // 步數追蹤
-  prevStable: null,      // 上一個穩定盤面 {codes}
+  prevStable: null,      // 上一個穩定盤面 {codes：比對用（看不清楚的格子用更早的盤面補上）, key：那次畫面的原始代碼, steps}
   trackedKey: '',        // 已經比對過的盤面
   lastMove: null,        // 剛剛偵測到的行動（見 trackMove）
   confirmed: new Set(DEFAULT_CONFIRMED), // 確認過的額外步數規則（之後固定，不再自動改）
@@ -102,6 +103,9 @@ const S = {
   // 計算建議（在背景執行緒）
   solving: 0,            // 正在算的工作編號（0 = 沒有）
   solveInfo: null,       // {depth, ms, final}
+  // 新版本（見 checkUpdate）
+  newVersion: null,      // 伺服器上的版本跟這頁不一樣時，是伺服器上的版本
+  updateLater: null,     // 按了「稍後」的那個版本：同一版不再提示
 };
 
 const frame = document.createElement('canvas');
@@ -511,10 +515,16 @@ function trackMove(codes) {
   const hint = S.results.map((r) => actionKey(r.action)); // 上一次的建議，平手時優先
   const det = detectMove(prev.codes, codes, gameCtx(), S.settings, hint);
   if (det.kind === 'same' || det.kind === 'noise') {
+    if (det.kind === 'same') {
+      // 看得清楚的格子都沒變，只是有些格子這次看不清楚（手指按著、動畫還在跑）：用上一個盤面補上。
+      // 不然接下來真的換好時，會拿這個看不清楚的盤面來比，認不出剛剛那一步，也記不住換之前的盤面。
+      // key 還是這次畫面的原始代碼（步數讀數用它對應盤面）
+      S.prevStable.codes = S.prevStable.codes.map((v, i) => (v < 0 && prev.codes[i] >= 0 ? prev.codes[i] : v));
+    }
     if (prev.steps != null) S.prevStable.steps = prev.steps;
     return;
   }
-  rememberBoard(prev.key);
+  rememberBoard(prev.codes.join(','));
   const lm = {
     id: Date.now(), from: prev.codes, toKey: codes.join(','), hint, det, reported: null,
     stepsBefore: prev.steps,           // 上一個盤面時畫面上的步數（讀得到的話）
@@ -559,7 +569,7 @@ function revertMoveEffects(lm) {
 
 // 使用者改正了目前盤面的辨識結果：重新判斷剛剛那一步
 function retrack(oldKey, codes) {
-  if (!S.prevStable || S.prevStable.codes.join(',') !== oldKey) {
+  if (!S.prevStable || S.prevStable.key !== oldKey) {
     // 改正前這個盤面沒被拿來比對過（例如看起來還在動畫中）
     trackMove(codes);
     return;
@@ -1093,7 +1103,13 @@ function renderAdvice() {
   const res = S.results;
   const meta = $('adviceMeta');
   const si = S.solveInfo;
-  meta.textContent = si ? `往後看了 ${si.depth} 步・${(si.ms / 1000).toFixed(1)} 秒` + (si.final ? '' : '，還在想更深…') : '';
+  // 設定的「最多往後看幾步」比預設少、而且就是停在那裡：寫出來（看得淺比較容易來回換）
+  const maxD = Math.round(Number(S.settings.depth)) || DEFAULT_PARAMS.depth;
+  const capped = si && si.final && maxD < DEFAULT_PARAMS.depth && si.depth >= maxD;
+  meta.textContent = si
+    ? `往後看了 ${si.depth} 步` + (capped ? `（設定的上限，預設是 ${DEFAULT_PARAMS.depth} 步）` : '')
+      + `・${(si.ms / 1000).toFixed(1)} 秒` + (si.final ? '' : '，還在想更深…') + `・v${VERSION}`
+    : '';
   if (!res.length && S.solving) {
     card.classList.add('idle');
     $('adviceTitle').textContent = '計算中…';
@@ -1826,7 +1842,48 @@ function setTracking(on) {
 }
 
 // ---------- 事件 ----------
+// ---------- 新版本 ----------
+// Safari 有時重新整理後還是用舊的快取。網頁定時讀伺服器上的 version.js（不用快取），
+// 版本跟自己不一樣就提示；按「更新」先重新下載每個檔案（蓋掉舊快取），再用新網址打開。
+const UPDATE_EVERY = 10 * 60 * 1000;
+let updateAt = 0;
+
+async function checkUpdate(force = false) {
+  if (!force && Date.now() - updateAt < 60 * 1000) return S.newVersion;
+  updateAt = Date.now();
+  try {
+    const res = await fetch(`js/version.js?t=${Date.now()}`, { cache: 'no-store' });
+    const m = res.ok ? /VERSION\s*=\s*'([^']+)'/.exec(await res.text()) : null;
+    if (m) S.newVersion = m[1] !== VERSION ? m[1] : null;
+  } catch (e) {
+    // 離線或伺服器沒回應：下次再看
+  }
+  renderUpdate();
+  return S.newVersion;
+}
+
+function renderUpdate() {
+  const bar = $('updateBar'), v = S.newVersion;
+  bar.hidden = !v || v === S.updateLater;
+  if (!bar.hidden) {
+    $('updateNow').disabled = false;
+    $('updateText').textContent = `網頁有新版本（v${v}，現在這頁是 v${VERSION}）。按「更新」載入，之後要再按一次「分享螢幕」。`;
+  }
+}
+
+async function applyUpdate() {
+  const v = S.newVersion;
+  if (!v) return;
+  save();
+  $('updateNow').disabled = true;
+  $('updateText').textContent = '下載新版本中…';
+  await Promise.all(FILES.map((f) => fetch(f, { cache: 'reload' }).catch(() => null)));
+  location.replace(location.pathname + '?v=' + encodeURIComponent(v));
+}
+
 function bind() {
+  $('updateNow').addEventListener('click', applyUpdate);
+  $('updateLater').addEventListener('click', () => { S.updateLater = S.newVersion; renderUpdate(); });
   $('btnShare').addEventListener('click', startShare);
   $('btnImage').addEventListener('click', () => $('fileInput').click());
   $('fileInput').addEventListener('change', (e) => {
@@ -1988,12 +2045,16 @@ function bind() {
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && S.stream && !S.wakeLock) requestWakeLock();
+    if (!document.hidden) checkUpdate();
   });
 }
 
 load();
 bind();
 renderGame();
+$('appVer').textContent = 'v' + VERSION;
+setTimeout(() => checkUpdate(true), 3000);
+setInterval(() => { if (!document.hidden) checkUpdate(true); }, UPDATE_EVERY);
 if (S.migrated.length) {
   save();
   setStatus(`已更新：${S.migrated.join('；')}`, 'ok');
@@ -2001,4 +2062,4 @@ if (S.migrated.length) {
 
 // 測試和除錯用：idle() 等建議算完
 const idle = () => new Promise((res) => { const w = () => (S.solving ? setTimeout(w, 20) : res()); w(); });
-window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, confirmRule, skipRule, idle, trackMove, gameCtx };
+window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, confirmRule, skipRule, idle, trackMove, gameCtx, checkUpdate, VERSION };

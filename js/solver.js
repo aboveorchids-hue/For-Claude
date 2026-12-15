@@ -430,6 +430,19 @@ function bestValue(b, ctx, d, P, lv, st) {
   return best;
 }
 
+// 兩個盤面一樣嗎：只比兩邊都看得清楚的格子（UNKNOWN 跳過），而且要有夠多格可以比
+const SAME_MIN_KNOWN = 24;
+export function sameBoard(a, b) {
+  let n = 0;
+  for (let i = 0; i < N * N; i++) {
+    const p = a[i], q = b[i];
+    if (p < 0 || q < 0) continue;
+    if (p !== q) return false;
+    n++;
+  }
+  return n >= SAME_MIN_KNOWN;
+}
+
 // 主入口：回傳所有第一步行動依總分排序的結果。
 // info（選填）會寫入 {depth: 實際看了幾步, ms}；onIter(results, depth) 每算完一層呼叫一次。
 export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
@@ -446,10 +459,16 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     return { a, r, free, score: r.gain + (free ? 1 : P.discount) * potential(r.board, r.ctx, P), steps: r.steps, plan: [], depth: 1 };
   });
   // ctxIn.recent：最近走過的盤面（app 記的，代碼用逗號接起來）。沒合成的交換如果會回到其中一個盤面
-  // （把剛剛的交換換回來、兩組交換輪流換……），等於白走，排名時扣分，避免來回換
-  const recent = new Set(Array.isArray(ctxIn && ctxIn.recent) ? ctxIn.recent : []);
-  const undo = (k) => recent.size > 0 && k.a.type === 'swap' && !k.r.merges.length && recent.has(k.r.board.join(','));
-  const rank = (k) => k.score - (undo(k) ? (Number(P.undoPenalty) || 0) : 0);
+  // （把剛剛的交換換回來、兩組交換輪流換……），等於白走，排名時扣分，避免來回換。
+  // 看不清楚的格子不算差異（見 sameBoard）：換的時候有一兩格沒看清楚，也認得出是走回去
+  const seen = (Array.isArray(ctxIn && ctxIn.recent) ? ctxIn.recent : [])
+    .map((k) => Int8Array.from(String(k).split(','), Number))
+    .filter((r) => r.length === N * N);
+  for (const k of roots) {
+    k.undo = seen.length > 0 && k.a.type === 'swap' && !k.r.merges.length && seen.some((r) => sameBoard(k.r.board, r));
+  }
+  const pen = Number(P.undoPenalty) || 0;
+  const rank = (k) => k.score - (k.undo ? pen : 0);
   const st = { tt: new Map(), deadline: Infinity, nodes: 0 };
   let reached = 1, lastTook = 0;
   const pack = () => roots
