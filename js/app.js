@@ -30,12 +30,14 @@ const DEFAULT_SETTINGS = {
   maxDist: 0.25,
   unsureMargin: 1.12,
   showLabels: true,
+  beep: true,           // 算完發出提示音
 };
 
 const SETTING_DEFS = [
   { section: '搜尋' },
   { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久：iPad 上 6 步約 1 秒、10 步約 5 秒、12 步約 8 秒，再多可能要幾十秒' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
+  { key: 'beep', label: '算完發出提示音', type: 'bool', desc: '每次算出建議時「叮」一聲。iPad 開著靜音時聽不到' },
   { section: '剩餘步數' },
   { key: 'trackSteps', label: '自動追蹤剩餘步數', type: 'bool', desc: '關掉時不讀畫面上的步數、不自動扣步數，建議也不管剩幾步（建議卡片最上面也可以切換）' },
   { key: 'readSteps', label: '讀遊戲畫面左上角的步數', type: 'bool', desc: '步數框的位置在「校正棋盤」調整' },
@@ -439,6 +441,28 @@ function scanOnce(force) {
   setStatus(unknownN ? `已辨識（${unknownN} 格看不清楚）` : '已辨識，畫面穩定', unknownN ? 'warn' : 'ok');
 }
 
+// ---------- 提示音 ----------
+// iPad 的 Safari 要在使用者點過畫面之後才能出聲：第一次點任何按鈕時準備好
+let audio = null;
+function unlockAudio() {
+  try {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+  } catch (e) { audio = null; }
+}
+let beeps = 0;
+function beep() {
+  if (!S.settings.beep || !audio || audio.state !== 'running') return;
+  beeps++;
+  const t = audio.currentTime, o = audio.createOscillator(), g = audio.createGain();
+  o.type = 'sine'; o.frequency.value = 1320;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.25, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.25);
+  o.connect(g).connect(audio.destination);
+  o.start(t); o.stop(t + 0.3);
+}
+
 // 建議在背景執行緒（solve-worker.js）計算；瀏覽器不支援時直接算（畫面會停一下）
 let worker = null;
 let workerOk = typeof Worker !== 'undefined';
@@ -480,6 +504,7 @@ function runSolve() {
   S.solveInfo = { ...info, final: true };
   S.solving = 0;
   renderAll();
+  if (S.results.length) beep();
 }
 
 function onSolved(e) {
@@ -492,6 +517,7 @@ function onSolved(e) {
   if (m.final) S.solving = 0;
   if (S.altIndex >= S.results.length) S.altIndex = 0;
   renderAll();
+  if (S.results.length) beep();
 }
 
 function reclassifyCurrent() {
@@ -1885,6 +1911,7 @@ async function applyUpdate() {
 }
 
 function bind() {
+  document.addEventListener('pointerdown', unlockAudio, true);
   $('updateNow').addEventListener('click', applyUpdate);
   $('updateLater').addEventListener('click', () => { S.updateLater = S.newVersion; renderUpdate(); });
   $('btnShare').addEventListener('click', startShare);
@@ -2065,4 +2092,4 @@ if (S.migrated.length) {
 
 // 測試和除錯用：idle() 等建議算完
 const idle = () => new Promise((res) => { const w = () => (S.solving ? setTimeout(w, 20) : res()); w(); });
-window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, confirmRule, skipRule, idle, trackMove, gameCtx, checkUpdate, VERSION };
+window.__m3 = { S, frame, scanOnce, runSolve, loadImageBlob, reportExtra, answerAsk, confirmRule, skipRule, idle, trackMove, gameCtx, checkUpdate, VERSION, beeps: () => beeps };
