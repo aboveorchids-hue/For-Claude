@@ -36,6 +36,12 @@ export const DEFAULT_PARAMS = {
   wMerge: 0.07,        // 合成本身（步數一樣時，先合成比較好）
   wGrowth: 1,          // 不管等級
   wPair: 0.08,         // 盤面潛力：相鄰同種道具（之後比較容易合成多個）
+  // 合成、點開寶箱空出來的格子會掉新道具（無法預知，搜尋裡當作不會合成）。新道具之後會帶來合成的機會，
+  // 所以路線走完時盤面上每多 1 格新道具，算它值 wFresh 步。用模擬遊戲（新道具照錄影的比例隨機掉）找出來的：
+  // 往後看 4 步、連續玩 10 天（24 局）每天平均走 0 → 11.9 步、0.7 → 20.0、1 → 19.0、1.5 → 18.7、2 → 18.2；
+  // 往後看 6 步（8 局）0 → 19.4、0.7 → 22.4、1 → 25.8；連續玩 30 天 0 → 9.2、1 → 13.5。
+  // 沒有這一項時，只合 3 個（不給步數）看起來沒用，建議會一直花好幾步準備湊 4 個以上，盤面越來越塞（後面空間太少）。
+  wFresh: 1,
   chestHold: 0.9,      // 寶箱一做出來就先算它 9 成的價值（點開才拿到剩下的）
   // 補血、雪靈狐放守衛處要花 1 步、不給步數：不算進建議，另外提醒（見 careActions）
   wHeal: 0,            // 補 1 滴血的價值（缺越多越高）；0 = 不建議
@@ -43,6 +49,9 @@ export const DEFAULT_PARAMS = {
   wHeartKeep: 0,       // 缺血時消耗治療蛋的懲罰（每顆）
   // 走回最近走過的盤面（例如把剛剛的交換換回來，等於白走兩步）：要比別的走法多這麼多分才建議
   undoPenalty: 0.3,
+  // 照著上一個建議走了（沒合成，盤面跟預計的一樣）：原路線的下一步排名時加這麼多分，
+  // 別的路線要明顯比較好才換，免得每一步都換方向、準備好的又不用
+  followBonus: 0.3,
   foxCode: DEFAULT_FOX,
 };
 
@@ -302,7 +311,7 @@ export function applyAction(b, act, ctx, P, stable = false) {
 
   if (stable && swapped && !lineAt(nb, act.a) && !lineAt(nb, act.b)) {
     if (nctx.stepsLeft != null) nctx.stepsLeft -= 1;
-    return { board: nb, ctx: nctx, gain: 0, steps: 0, extra: 0, merges: [], opened: 0, chain: 0 };
+    return { board: nb, ctx: nctx, gain: 0, steps: 0, extra: 0, merges: [], opened: 0, chain: 0, freed: 0 };
   }
   const heartsBefore = countCode(nb, HEAL_EGG);
   const res = resolve(nb, swapped, P);
@@ -322,12 +331,21 @@ export function applyAction(b, act, ctx, P, stable = false) {
     gain -= P.wHeartKeep * (short(heartsAfter) - short(heartsBefore));
   }
   if (nctx.stepsLeft != null) nctx.stepsLeft = nctx.stepsLeft - actionCost(act) + extra;
-  return { board: res.board, ctx: nctx, gain, steps, extra, merges: res.merges, opened, chain: res.chain };
+  // 騰出幾格（會掉幾個新道具）：每組合成 n 個留下 1 個；點開寶箱、補血、放守衛處各空出 1 格
+  let freed = act.type === 'swap' ? 0 : 1;
+  for (const m of res.merges) freed += m.n - 1;
+  return { board: res.board, ctx: nctx, gain, steps, extra, merges: res.merges, opened, chain: res.chain, freed };
 }
 
 // 盤面潛力：相鄰或隔一格的同種道具越多，下一步越容易合成；雪靈狐越接近空的守衛處越好
 export function potential(b, ctx, P) {
   let p = 0;
+  if (P.wFresh) {
+    // UNKNOWN = 這條路線上合成、點寶箱後新掉下來的格子；一開始就看不清楚的格子（ctx.fresh0 個）不算
+    let u = 0;
+    for (let i = 0; i < b.length; i++) if (b[i] === UNKNOWN) u++;
+    p += P.wFresh * Math.max(0, u - (ctx.fresh0 || 0));
+  }
   for (let r = 0; r < N; r++) {
     for (let c = 0; c < N; c++) {
       const v = b[r * N + c];
@@ -462,6 +480,7 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
   const P = { ...DEFAULT_PARAMS, ...paramsIn };
   const ctx = makeCtx(ctxIn);
   const b = Int8Array.from(board);
+  ctx.fresh0 = countCode(b, UNKNOWN); // 一開始就看不清楚的格子：不算新道具（見 potential）
   const t0 = now();
   const budget = Math.max(50, Number(P.timeMs) || 0);
   const maxD = Math.max(1, Math.min(16, Math.round(Number(P.depth) || 1)));
@@ -481,7 +500,18 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     k.undo = seen.length > 0 && k.a.type === 'swap' && !k.r.merges.length && seen.some((r) => sameBoard(k.r.board, r));
   }
   const pen = Number(P.undoPenalty) || 0;
-  const rank = (k) => k.score - (k.undo ? pen : 0);
+  // ctxIn.follow = {board, next}（或好幾個）：之前的建議走完（沒合成）預計的盤面和路線的下一步。
+  // 現在的盤面就是那個盤面（使用者照著走了）時，路線的下一步排名加 followBonus：別的路線要明顯比較好才換
+  const fws = ctxIn && ctxIn.follow ? [].concat(ctxIn.follow) : [];
+  for (const fw of fws) {
+    if (!fw || !fw.next || !fw.board) continue;
+    const want = Int8Array.from(String(fw.board).split(','), Number);
+    if (want.length !== N * N || !sameBoard(b, want)) continue;
+    for (const k of roots) if (actionKey(k.a) === fw.next) k.follow = true;
+    break;
+  }
+  const keep = Number(P.followBonus) || 0;
+  const rank = (k) => k.score - (k.undo ? pen : 0) + (k.follow ? keep : 0);
   const byRoot = (x, y) => (rank(y) - rank(x)) || (x.ord - y.ord);
   // P.part = {i, n}：分給 n 個背景執行緒同時算時，這個執行緒負責第一步排名的第 i、i+n、i+2n… 個
   // （好的第一步平均分到每個執行緒），每個執行緒深入算的名額也分成 n 份
@@ -500,11 +530,13 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       opened: k.r.opened,
       chain: k.r.chain,
       merges: k.r.merges,
+      freed: k.r.freed,
+      follow: !!k.follow,
       after: k.r.board,
       score: k.score,
       steps: k.steps,      // 這樣走（照預計的路線）預計多賺幾步，越後面打越多折
       depth: k.depth,
-      plan: k.plan.map((p) => ({ action: p.a, gain: p.r.gain, extra: p.r.extra, opened: p.r.opened, chain: p.r.chain, merges: p.r.merges })),
+      plan: k.plan.map((p) => ({ action: p.a, gain: p.r.gain, extra: p.r.extra, opened: p.r.opened, chain: p.r.chain, merges: p.r.merges, freed: p.r.freed })),
       rank: rank(k),
       ord: k.ord,
     }))
@@ -526,7 +558,7 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     // （不是這個執行緒負責的也算：合併時同一個走法取看得最深的）
     if (D >= 3) for (const k of mine.slice(0, 5)) if (k.plan.length) inPlans.add(actionKey(k.plan[0].a));
     const top = new Set(mine.slice(0, nb));
-    const deep = D >= 3 ? roots.filter((k) => top.has(k) || (k.mine && k.free) || inPlans.has(actionKey(k.a))) : mine;
+    const deep = D >= 3 ? roots.filter((k) => top.has(k) || (k.mine && (k.free || k.follow)) || inPlans.has(actionKey(k.a))) : mine;
     const next = [];
     let changed = false;
     try {

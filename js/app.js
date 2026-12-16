@@ -94,6 +94,7 @@ const S = {
   lastMove: null,        // 剛剛偵測到的行動（見 trackMove）
   confirmed: new Set(DEFAULT_CONFIRMED), // 確認過的額外步數規則（之後固定，不再自動改）
   recent: [],            // 最近走過的盤面（見 rememberBoard）
+  follow: [],            // 照建議走（沒合成）後預計的盤面和路線的下一步（見 rememberFollow）
   dark: null,            // 棋盤被蓋住的期間 {since, steps}
   note: null,            // 'newday' | 'check'
   // 讀畫面上的步數
@@ -495,9 +496,20 @@ function stopWorkers() {
   workers = [];
 }
 
+// 照著建議走、沒合成時，下一個盤面就是 r.after（完全可以預知）。記下來，下一次計算時如果盤面真的是它，
+// 原路線的下一步排名加分（solver 的 followBonus）：別的路線要明顯比較好才換，免得每一步都換方向
+const FOLLOW_KEEP = 6;
+function rememberFollow(r) {
+  if (!r || r.action.type !== 'swap' || r.merges.length || !r.plan || !r.plan.length || !r.after) return;
+  const board = Array.from(r.after).join(',');
+  S.follow = S.follow.filter((f) => f.board !== board);
+  S.follow.push({ board, next: actionKey(r.plan[0].action) });
+  if (S.follow.length > FOLLOW_KEEP) S.follow.shift();
+}
+
 function runSolve() {
   if (!S.cur || !S.cur.codes) return;
-  const base = { board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent] }, params: { ...S.settings, timeMs: Infinity } }; // 不限時間：一定算到設定的步數
+  const base = { board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent], follow: [...S.follow] }, params: { ...S.settings, timeMs: Infinity } }; // 不限時間：一定算到設定的步數
   S.results = []; S.altIndex = 0; S.solveInfo = null;
   if (workerOk) {
     // 上一個還沒算完的盤面已經過時：直接停掉重開
@@ -518,6 +530,7 @@ function runSolve() {
   S.results = solve(base.board, base.ctx, base.params, info);
   S.solveInfo = { ...info, final: true, threads: 1 };
   S.solving = 0;
+  rememberFollow(S.results[0]);
   renderAll();
   if (S.results.length) beep();
 }
@@ -545,6 +558,7 @@ function onSolved(e) {
   S.solveInfo = { depth: Math.max(...job.depth), ms, final: true, threads: job.n };
   S.solving = 0;
   if (S.altIndex >= S.results.length) S.altIndex = 0;
+  rememberFollow(S.results[S.altIndex]);
   renderAll();
   if (S.results.length) beep();
 }
@@ -918,7 +932,7 @@ function detailText(r) {
     const sl = gameCtx().stepsLeft;
     if (sl != null && sl <= 1) parts.push('步數歸零就天黑，先點開才能繼續走');
   }
-  if (r.merges.length) parts.push((r.action.type === 'swap' ? '合成 ' : '掉下來後合成 ') + describeMerges(r.merges));
+  if (r.merges.length) parts.push((r.action.type === 'swap' ? '合成 ' : '掉下來後合成 ') + describeMerges(r.merges) + (r.freed ? `，騰出 ${r.freed} 格` : ''));
   else if (r.action.type === 'swap') {
     const next = r.plan.find((p) => p.merges.length);
     parts.push(next ? '這步先排位置，之後才合成' : '這步不會立即合成');
@@ -1190,13 +1204,21 @@ function renderAdvice() {
   $('adviceDetail').textContent = detailText(r);
   const keepChest = r.action.type !== 'chest' && S.cur.codes.some(isChest)
     ? '盤面上的寶箱先留著湊 3 個合成（比較划算），快沒步數時會提醒你點開。' : '';
-  // 最後一次合成（或點寶箱）之後的步驟只是湊滿往後看的步數（常常是同一組換來換去），不顯示
-  let last = -1;
-  r.plan.forEach((p, i) => { if (p.merges.length || p.opened || p.action.type === 'chest') last = i; });
-  const shown = r.plan.slice(0, Math.max(last + 1, Math.min(1, r.plan.length)));
-  $('advicePlan').textContent = `這條路線預計多賺 ${fmtSteps(r.steps)}。` + (shown.length
-    ? `之後：${shown.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}）` : '')).join(' → ')}。有新道具掉下來後會重新計算。`
-    : '') + keepChest;
+  // 路線只寫到第一次合成（或點寶箱）：在那之前盤面完全可以預知；之後會掉新道具，到時候再算
+  const changes = (p) => p.merges.length || p.opened || p.action.type === 'chest';
+  let shown = [], tail;
+  if (changes(r)) {
+    tail = r.action.type === 'chest' ? '點開後上面會掉新道具，下一步到時候再算。' : '這步合成後會掉新道具，下一步到時候再算。';
+  } else {
+    const k = r.plan.findIndex(changes);
+    shown = k >= 0 ? r.plan.slice(0, k + 1) : r.plan.slice(0, 1);
+    tail = k >= 0 ? (shown[k].action.type === 'chest' ? '' : '合成後會掉新道具，之後到時候再算。') : '往後看的步數內沒有合成。';
+  }
+  const fr = res.find((x) => x.follow);
+  const route = fr ? (r === fr ? '照上一步的路線。' : (S.altIndex === 0 ? '換了路線：這條比原本的明顯好。' : '')) : '';
+  $('advicePlan').textContent = route + `這條路線預計多賺 ${fmtSteps(r.steps)}。` + (shown.length
+    ? `之後：${shown.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}，騰出 ${p.freed} 格）` : '')).join(' → ')}。`
+    : '') + tail + keepChest;
   const list = $('altList');
   list.innerHTML = '';
   res.slice(0, 5).forEach((x, i) => {
@@ -1208,7 +1230,7 @@ function renderAdvice() {
     sc.className = 'alt-score';
     sc.textContent = fmtSteps(x.steps);
     li.append(t, sc);
-    li.addEventListener('click', () => { S.altIndex = i; renderAdvice(); renderBoard(); });
+    li.addEventListener('click', () => { S.altIndex = i; rememberFollow(res[i]); renderAdvice(); renderBoard(); });
     list.appendChild(li);
   });
   alt.hidden = false;
@@ -1256,7 +1278,8 @@ function renderBoard() {
       g.fillStyle = 'rgba(255, 61, 110, 0.22)';
       for (const i of m.cells) { const p = cellRect(i); g.fillRect(p.x + 1, p.y + 1, G.cw - 2, G.ch - 2); }
     }
-    if (res.plan[0]) drawAction(g, res.plan[0].action, G, cellRect, center, true);
+    // 預計的下一步：這一步沒合成時才畫（合成後會掉新道具，到時候再算）
+    if (res.plan[0] && res.action.type === 'swap' && !res.merges.length) drawAction(g, res.plan[0].action, G, cellRect, center, true);
     drawAction(g, res.action, G, cellRect, center, false);
   }
 

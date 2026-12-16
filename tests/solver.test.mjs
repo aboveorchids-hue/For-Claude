@@ -1,6 +1,6 @@
 // 用錄影裡實際出現過的盤面驗證規則與搜尋。執行：node tests/solver.test.mjs
 import assert from 'node:assert/strict';
-import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, sameBoard, DEFAULT_PARAMS } from '../js/solver.js';
+import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, sameBoard, potential, actionKey, DEFAULT_PARAMS } from '../js/solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS } from '../js/learn.js';
 import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, cellName } from '../js/types.js';
 
@@ -78,10 +78,13 @@ test('B2↔B3 湊 4 個葉芽 → +3 步', () => {
   assert.equal(r.extra, 3);
 });
 
-test('65.3 秒盤面最佳行動是 B2↔B3', () => {
-  const res = solve(board653, { hp: 5, maxHp: 5 });
+test('65.3 秒盤面：前兩步內做 B2↔B3（湊 4 個葉芽 +3），騰出 3 格', () => {
+  const res = solve(board653, { hp: 5, maxHp: 5 }, { timeMs: 1e9 });
   console.log('   前三名:', res.slice(0, 3).map((r) => `${fmt(r.action)} 預計 +${r.steps.toFixed(2)} 步`).join(' | '));
-  assert.equal(fmt(res[0].action), 'B2↔B3');
+  const top = res[0];
+  assert.ok(fmt(top.action) === 'B2↔B3' || (top.plan[0] && fmt(top.plan[0].action) === 'B2↔B3'), '第一或第二步是 B2↔B3');
+  const direct = res.find((r) => fmt(r.action) === 'B2↔B3');
+  assert.equal(direct.freed, 3, '4 個合成 1 個，騰出 3 格');
 });
 
 test('只看步數：缺血時不建議補血，但提醒列得出來；給了補血價值才會建議', () => {
@@ -173,17 +176,21 @@ const shotBefore = Int8Array.from(shotAfter);
 [shotBefore[at('E5')], shotBefore[at('F5')]] = [shotAfter[at('F5')], shotAfter[at('E5')]];
 
 test('截圖的盤面、往後看 3 步：照建議一直走，不會走回走過的盤面', () => {
-  let b = Int8Array.from(shotBefore), steps = 5;
+  let b = Int8Array.from(shotBefore), steps = 5, merged = null;
   const seen = [b.join(',')];
+  const walk = [];
   while (steps > 0) {
     const ctx = { hp: 5, maxHp: 10, stepsLeft: steps };
-    const top = solve(b, { ...ctx, recent: seen.slice(-12) }, { depth: 3 })[0];
+    const top = solve(b, { ...ctx, recent: seen.slice(-12) }, { depth: 3, timeMs: 1e9 })[0];
     const r = applyAction(b, top.action, ctx, DEFAULT_PARAMS);
-    if (top.action.type !== 'swap' || r.merges.length) break;
+    walk.push(fmt(top.action) + (r.merges.length ? '（合成）' : ''));
+    if (top.action.type !== 'swap' || r.merges.length) { merged = r.merges.length ? top : null; break; }
     assert.ok(!seen.includes(r.board.join(',')), `剩 ${steps} 步：${fmt(top.action)} 走回走過的盤面`);
     seen.push(r.board.join(',')); b = r.board; steps = r.ctx.stepsLeft;
   }
-  assert.equal(steps, 0, '走到沒步數');
+  console.log('   ' + walk.join(' → '));
+  // 沒有步數可賺：一直換到沒步數，或是合成騰出空間（新掉下來的道具之後可能合成）
+  assert.ok(steps === 0 || (merged && merged.freed >= 2), '走到沒步數，或合成騰出空間');
 });
 
 // 使用者截圖（12/16 中午）：不追蹤步數、往後看 10 步，以前建議先白換 A1↔B1 再走 D4↔E4…
@@ -197,12 +204,23 @@ const shotNoon = Int8Array.from([
 ].flatMap((r) => r.split(' ').map((n) => (n in T ? T[n] : code({ GRASS, WATER, FIRE, PINK }[n.slice(0, -1)], 3)))));
 
 test('截圖的盤面、往後看 8 步：直接走的第一步（D4↔E4）一定深入算，排在「先白換 A1↔B1 再走 D4↔E4」前面', () => {
-  const res = solve(shotNoon, { hp: 5, maxHp: 5, stepsLeft: null }, { depth: 8, timeMs: 1e9 });
+  // 用不算空格價值的評分（這個盤面那時候才會出現「先白換」的路線）；深入算路線裡的走法跟評分無關
+  const res = solve(shotNoon, { hp: 5, maxHp: 5, stepsLeft: null }, { depth: 8, timeMs: 1e9, wFresh: 0 });
   const find = (n) => res.find((x) => x.action.type === 'swap' && fmt(x.action) === n);
   const direct = find('D4↔E4'), waste = find('A1↔B1');
   assert.ok(waste.plan.length && fmt(waste.plan[0].action) === 'D4↔E4', '白換的路線接著走 D4↔E4');
   assert.equal(direct.depth, 8, 'D4↔E4 有看滿 8 步');
   assert.ok(direct.score > waste.score, `直接走 ${direct.score.toFixed(2)} > 先白換 ${waste.score.toFixed(2)}`);
+});
+
+test('截圖的盤面（以前一直建議 A1↔B1）：現在的路線 8 步裡合成好幾次，沒有同一組換來換去', () => {
+  const top = solve(shotNoon, { hp: 5, maxHp: 5, stepsLeft: null }, { depth: 8, timeMs: 1e9 })[0];
+  const steps = [top, ...top.plan];
+  const merges = steps.filter((p) => p.merges.length).length;
+  console.log(`   ${fmt(top.action)}：${steps.map((p) => fmt(p.action) + (p.merges.length ? '*' : '')).join(' ')}`);
+  assert.ok(merges >= 4, `合成 ${merges} 次`);
+  assert.ok(steps.findIndex((p) => p.merges.length) <= 1, '前兩步內就合成');
+  assert.notEqual(fmt(top.action), 'A1↔B1');
 });
 
 test('比對走過的盤面時，看不清楚的格子不算差異（但要有夠多格看得清楚）', () => {
@@ -444,6 +462,59 @@ test('規則：寶箱 Lv4 +250 照算，確認後預計步數就照新的數字'
   const r = ruleFromObservation(feat({ chest4: 1 }), 250, DEFAULT_PARAMS, conf);
   assert.equal(r.value, 250);
   assert.equal(predictExtra(feat({ ex2: 2 }), { ...DEFAULT_PARAMS, ex2: 6 }), 12);
+});
+
+// 沒有步數可賺（只能合 3 個）的盤面：以前把新掉下來的格子當作沒用，6 步都在換位置；
+// 現在騰出的格子也算價值，會先合成騰出空間
+const boardSpace = parse([
+  '小火龍 治療蛋 綠蛋 治療蛋 粉靈 粉靈',
+  '水滴 水滴 葉苞 小火龍 治療蛋 葉芽',
+  '葉苞 葉芽 金元寶 水龜 橘蛋 綠蛋',
+  '水殼 橘蛋 金元寶 綠蛋 水龜 火團',
+  '粉靈 葉苞 小火龍 葉苞 粉靈 水殼',
+  '橘蛋 橘蛋 水殼 橘蛋 小火龍 火團',
+]);
+const ctxSpace = { hp: 5, maxHp: 5, stepsLeft: 5 };
+
+test('空格價值：沒有步數可賺時先合成騰出空間（C6↔D6 合 3 個橘蛋），不是一直換位置', () => {
+  const old = solve(boardSpace, ctxSpace, { depth: 6, timeMs: 1e9, wFresh: 0 })[0];
+  const top = solve(boardSpace, ctxSpace, { depth: 6, timeMs: 1e9 })[0];
+  const merges = (r) => (r.merges.length ? 1 : 0) + r.plan.filter((p) => p.merges.length).length;
+  console.log(`   以前：${fmt(old.action)}，路線合成 ${merges(old)} 次｜現在：${fmt(top.action)}，騰出 ${top.freed} 格，路線合成 ${merges(top)} 次`);
+  assert.equal(merges(old), 0, '以前：6 步都沒合成');
+  assert.equal(fmt(top.action), 'C6↔D6');
+  assert.ok(top.merges.length === 1 && top.merges[0].n === 3);
+  assert.equal(top.freed, 2, '合 3 個留 1 個，騰出 2 格');
+  assert.ok(merges(top) >= 3, '路線裡合成好幾次');
+});
+
+test('空格價值：一開始就看不清楚的格子不算新道具', () => {
+  const b = Int8Array.from(boardSpace);
+  b[0] = UNKNOWN; b[7] = UNKNOWN;
+  const ctx = { hp: 5, maxHp: 5, fresh0: 2 };
+  assert.equal(potential(b, ctx, DEFAULT_PARAMS), potential(b, ctx, { ...DEFAULT_PARAMS, wFresh: 0 }));
+  const c = Int8Array.from(b); c[1] = UNKNOWN; // 路線上多掉了 1 格新道具
+  assert.ok(Math.abs(potential(c, ctx, DEFAULT_PARAMS) - potential(c, ctx, { ...DEFAULT_PARAMS, wFresh: 0 }) - DEFAULT_PARAMS.wFresh) < 1e-9);
+});
+
+test('照著上一個建議走了（盤面一樣）：原路線的下一步差不多好就繼續走，不換方向', () => {
+  const P = { depth: 6, timeMs: 1e9 };
+  const res = solve(boardSpace, ctxSpace, P);
+  const alt = res.find((x, i) => i > 0 && res[0].rank - x.rank < DEFAULT_PARAMS.followBonus);
+  assert.ok(alt, '有一個差不多好的走法');
+  const key = Array.from(boardSpace).join(',');
+  const kept = solve(boardSpace, { ...ctxSpace, follow: { board: key, next: actionKey(alt.action) } }, P);
+  assert.equal(fmt(kept[0].action), fmt(alt.action), '繼續走原路線');
+  assert.ok(kept[0].follow);
+  assert.equal(kept[0].depth, res[0].depth, '原路線的下一步有看滿步數');
+  // 盤面不一樣（沒照著走）：不加分
+  const other = Int8Array.from(boardSpace); [other[0], other[1]] = [other[1], other[0]];
+  const no = solve(boardSpace, { ...ctxSpace, follow: { board: Array.from(other).join(','), next: actionKey(alt.action) } }, P);
+  assert.equal(fmt(no[0].action), fmt(res[0].action));
+  // 原路線明顯比較差：還是換
+  const far = res.find((x) => res[0].rank - x.rank > DEFAULT_PARAMS.followBonus + 0.05);
+  const sw = solve(boardSpace, { ...ctxSpace, follow: { board: key, next: actionKey(far.action) } }, P);
+  assert.equal(fmt(sw[0].action), fmt(res[0].action), '差太多就換路線');
 });
 
 console.log(`\n${pass} 項通過`);
