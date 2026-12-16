@@ -34,8 +34,7 @@ const DEFAULT_SETTINGS = {
 
 const SETTING_DEFS = [
   { section: '搜尋' },
-  { key: 'depth', label: '最多往後看幾步', min: 1, max: 8, step: 1, desc: '一層一層加深，想到下面的時間上限就停；實際看了幾步會寫在建議下面' },
-  { key: 'timeMs', label: '每次最多想多久（毫秒）', min: 200, max: 10000, step: 100, desc: '越久看得越深；1500 大約可以看 6 步' },
+  { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久：iPad 上 6 步約 1 秒、10 步約 5 秒、12 步約 8 秒，再多可能要幾十秒' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { section: '剩餘步數' },
   { key: 'trackSteps', label: '自動追蹤剩餘步數', type: 'bool', desc: '關掉時不讀畫面上的步數、不自動扣步數，建議也不管剩幾步（建議卡片最上面也可以切換）' },
@@ -463,7 +462,7 @@ function makeWorker() {
 
 function runSolve() {
   if (!S.cur || !S.cur.codes) return;
-  const job = { id: ++jobSeq, board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent] }, params: { ...S.settings } };
+  const job = { id: ++jobSeq, board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent] }, params: { ...S.settings, timeMs: Infinity } }; // 不限時間：一定算到設定的步數
   S.results = []; S.altIndex = 0; S.solveInfo = null;
   if (workerOk) {
     // 上一個還沒算完的盤面已經過時：直接停掉重開
@@ -486,8 +485,10 @@ function runSolve() {
 function onSolved(e) {
   const m = e.data;
   if (!S.solving || m.id !== S.solving) return;
-  S.results = m.results;
   S.solveInfo = { depth: m.depth, ms: m.ms, final: m.final };
+  // 還沒算到設定的步數：不給建議，只更新進度
+  if (!m.final) { renderAll(); return; }
+  S.results = m.results;
   if (m.final) S.solving = 0;
   if (S.altIndex >= S.results.length) S.altIndex = 0;
   renderAll();
@@ -1106,14 +1107,16 @@ function renderAdvice() {
   // 設定的「最多往後看幾步」比預設少、而且就是停在那裡：寫出來（看得淺比較容易來回換）
   const maxD = Math.round(Number(S.settings.depth)) || DEFAULT_PARAMS.depth;
   const capped = si && si.final && maxD < DEFAULT_PARAMS.depth && si.depth >= maxD;
-  meta.textContent = si
+  meta.textContent = si && si.final
     ? `往後看了 ${si.depth} 步` + (capped ? `（設定的上限，預設是 ${DEFAULT_PARAMS.depth} 步）` : '')
-      + `・${(si.ms / 1000).toFixed(1)} 秒` + (si.final ? '' : '，還在想更深…') + `・v${VERSION}`
+      + `・${(si.ms / 1000).toFixed(1)} 秒・v${VERSION}`
     : '';
   if (!res.length && S.solving) {
     card.classList.add('idle');
     $('adviceTitle').textContent = '計算中…';
-    $('adviceDetail').textContent = '';
+    $('adviceDetail').textContent = si
+      ? `已經看到 ${si.depth}／${maxD} 步・${(si.ms / 1000).toFixed(1)} 秒，算到 ${maxD} 步才給建議`
+      : `算到 ${maxD} 步才給建議`;
     $('advicePlan').textContent = '';
     alt.hidden = true;
     return;

@@ -451,7 +451,7 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
   const b = Int8Array.from(board);
   const t0 = now();
   const budget = Math.max(50, Number(P.timeMs) || 0);
-  const maxD = Math.max(1, Math.min(12, Math.round(Number(P.depth) || 1)));
+  const maxD = Math.max(1, Math.min(16, Math.round(Number(P.depth) || 1)));
   const stable = findGroups(b).length === 0;
   const roots = searchActions(b, ctx, P, true).map((a) => {
     const r = applyAction(b, a, ctx, P, stable);

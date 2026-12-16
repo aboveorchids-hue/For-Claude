@@ -4,15 +4,10 @@ import { solve } from './solver.js';
 self.onmessage = (e) => {
   const { id, board, ctx, params } = e.data;
   const t0 = performance.now();
-  let lastPost = 0;
   const info = {};
-  // 一層一層加深：超過 0.3 秒還沒算完時，先送出目前最深那層的結果
+  // 一層一層加深：每算完一層只回報進度（看到第幾步），算到設定的步數才送出建議
   const results = solve(board, ctx, params, info, (res, depth) => {
-    const t = performance.now();
-    if (t - t0 > 300 && t - lastPost > 300) {
-      lastPost = t;
-      self.postMessage({ id, results: res, depth, ms: t - t0, final: false });
-    }
+    self.postMessage({ id, depth, ms: performance.now() - t0, final: false });
   });
   self.postMessage({ id, results, depth: info.depth, ms: info.ms, final: true });
 };
