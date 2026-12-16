@@ -497,7 +497,11 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     roots.sort((x, y) => rank(y) - rank(x));
     // 點寶箱（不扣步數）一定深入算：步數快用完時，點開後能走多遠要看得到
     const nb = Math.max(1, +P.rootBeam || 20);
-    const deep = D >= 3 ? roots.filter((k, i) => i < nb || k.free) : roots;
+    // 前幾名路線裡用到的走法也一定深入算：交換常常可以調換順序，先白走一步再做的路線，
+    // 跟直接做的路線一樣好；直接做的那個第一步要看得到（才會因為早合成、少打折而勝出）
+    const inPlans = new Set();
+    if (D >= 3) for (const k of roots.slice(0, 5)) for (const p of k.plan) inPlans.add(actionKey(p.a));
+    const deep = D >= 3 ? roots.filter((k, i) => i < nb || k.free || inPlans.has(actionKey(k.a))) : roots;
     const next = [];
     let changed = false;
     try {

@@ -186,6 +186,25 @@ test('截圖的盤面、往後看 3 步：照建議一直走，不會走回走�
   assert.equal(steps, 0, '走到沒步數');
 });
 
+// 使用者截圖（12/16 中午）：不追蹤步數、往後看 10 步，以前建議先白換 A1↔B1 再走 D4↔E4…
+const shotNoon = Int8Array.from([
+  '金元寶 火團 水滴 橘蛋 水滴 水滴',
+  '水滴 治療蛋 粉靈 綠蛋 葉芽 綠蛋',
+  '水滴 水殼 水殼 粉靈 綠蛋 綠蛋',
+  '水龜 水滴 水滴 水殼 粉靈 水殼',
+  'GRASS3 雪靈狐 粉靈 水殼 水殼 綠蛋',
+  '橘蛋 WATER3 FIRE3 PINK3 小火龍 葉苞',
+].flatMap((r) => r.split(' ').map((n) => (n in T ? T[n] : code({ GRASS, WATER, FIRE, PINK }[n.slice(0, -1)], 3)))));
+
+test('截圖的盤面、往後看 8 步：直接走的第一步（D4↔E4）一定深入算，排在「先白換 A1↔B1 再走 D4↔E4」前面', () => {
+  const res = solve(shotNoon, { hp: 5, maxHp: 5, stepsLeft: null }, { depth: 8, timeMs: 1e9 });
+  const find = (n) => res.find((x) => x.action.type === 'swap' && fmt(x.action) === n);
+  const direct = find('D4↔E4'), waste = find('A1↔B1');
+  assert.ok(waste.plan.length && fmt(waste.plan[0].action) === 'D4↔E4', '白換的路線接著走 D4↔E4');
+  assert.equal(direct.depth, 8, 'D4↔E4 有看滿 8 步');
+  assert.ok(direct.score > waste.score, `直接走 ${direct.score.toFixed(2)} > 先白換 ${waste.score.toFixed(2)}`);
+});
+
 test('比對走過的盤面時，看不清楚的格子不算差異（但要有夠多格看得清楚）', () => {
   assert.ok(sameBoard(shotAfter, shotAfter));
   const blur = Int8Array.from(shotAfter); blur[at('A1')] = UNKNOWN; blur[at('C6')] = UNKNOWN;

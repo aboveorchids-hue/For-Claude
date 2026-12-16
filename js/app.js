@@ -1161,8 +1161,12 @@ function renderAdvice() {
   $('adviceDetail').textContent = detailText(r);
   const keepChest = r.action.type !== 'chest' && S.cur.codes.some(isChest)
     ? '盤面上的寶箱先留著湊 3 個合成（比較划算），快沒步數時會提醒你點開。' : '';
-  $('advicePlan').textContent = `這條路線預計多賺 ${fmtSteps(r.steps)}。` + (r.plan.length
-    ? `之後：${r.plan.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}）` : '')).join(' → ')}。有新道具掉下來後會重新計算。`
+  // 最後一次合成（或點寶箱）之後的步驟只是湊滿往後看的步數（常常是同一組換來換去），不顯示
+  let last = -1;
+  r.plan.forEach((p, i) => { if (p.merges.length || p.opened || p.action.type === 'chest') last = i; });
+  const shown = r.plan.slice(0, Math.max(last + 1, Math.min(1, r.plan.length)));
+  $('advicePlan').textContent = `這條路線預計多賺 ${fmtSteps(r.steps)}。` + (shown.length
+    ? `之後：${shown.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}）` : '')).join(' → ')}。有新道具掉下來後會重新計算。`
     : '') + keepChest;
   const list = $('altList');
   list.innerHTML = '';
