@@ -2,7 +2,7 @@ import {
   N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES,
   typeName, typeShort, typeColor, cellName,
 } from './types.js';
-import { solve, findGroups, actionKey, isChest, chainCount, chestValue, careActions, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
+import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
@@ -31,11 +31,13 @@ const DEFAULT_SETTINGS = {
   unsureMargin: 1.12,
   showLabels: true,
   beep: true,           // 算完發出提示音
+  workers: 6,           // 同時用幾個背景執行緒（核心）算
 };
 
 const SETTING_DEFS = [
   { section: '搜尋' },
   { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久：iPad 上 6 步約 1 秒、10 步約 5 秒、12 步約 8 秒，再多可能要幾十秒' },
+  { key: 'workers', label: '同時用幾個核心算', min: 1, max: 8, step: 1, desc: 'iPad Pro M2 有 8 個核心；開越多算越快，但比較耗電、比較熱，遊戲也可能稍微卡一下。1 = 只用一個' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { key: 'beep', label: '算完發出提示音', type: 'bool', desc: '每次算出建議時「叮」一聲。iPad 開著靜音時聽不到' },
   { section: '剩餘步數' },
@@ -463,10 +465,14 @@ function beep() {
   o.start(t); o.stop(t + 0.3);
 }
 
-// 建議在背景執行緒（solve-worker.js）計算；瀏覽器不支援時直接算（畫面會停一下）
-let worker = null;
+// 建議在背景執行緒（solve-worker.js）計算；瀏覽器不支援時直接算（畫面會停一下）。
+// 開好幾個執行緒同時算（設定「同時用幾個核心算」），第一步的候選平均分給它們，最後合起來比
+let workers = [];
 let workerOk = typeof Worker !== 'undefined';
 let jobSeq = 0;
+let job = null; // 正在算的工作 {id, n, done: [], depth: [], ms: []}
+
+const workerCount = () => Math.max(1, Math.min(8, Math.round(Number(S.settings.workers)) || 1));
 
 function makeWorker() {
   try {
@@ -474,7 +480,7 @@ function makeWorker() {
     w.onmessage = onSolved;
     w.onerror = (e) => {
       console.warn('背景計算失敗，改成直接計算', e);
-      workerOk = false; worker = null;
+      workerOk = false; stopWorkers();
       if (S.solving) { S.solving = 0; runSolve(); }
     };
     return w;
@@ -484,24 +490,33 @@ function makeWorker() {
   }
 }
 
+function stopWorkers() {
+  for (const w of workers) w.terminate();
+  workers = [];
+}
+
 function runSolve() {
   if (!S.cur || !S.cur.codes) return;
-  const job = { id: ++jobSeq, board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent] }, params: { ...S.settings, timeMs: Infinity } }; // 不限時間：一定算到設定的步數
+  const base = { board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent] }, params: { ...S.settings, timeMs: Infinity } }; // 不限時間：一定算到設定的步數
   S.results = []; S.altIndex = 0; S.solveInfo = null;
   if (workerOk) {
     // 上一個還沒算完的盤面已經過時：直接停掉重開
-    if (S.solving && worker) { worker.terminate(); worker = null; }
-    if (!worker) worker = makeWorker();
-    if (worker) {
-      S.solving = job.id;
-      worker.postMessage(job);
+    const n = workerCount();
+    if (S.solving || workers.length !== n) stopWorkers();
+    while (workers.length < n) { const w = makeWorker(); if (!w) break; workers.push(w); }
+    if (workers.length === n) {
+      const id = ++jobSeq;
+      job = { id, n, t0: performance.now(), done: new Array(n).fill(null), depth: new Array(n).fill(1) };
+      S.solving = id;
+      workers.forEach((w, i) => w.postMessage({ ...base, id, params: { ...base.params, part: { i, n } }, i }));
       renderAll();
       return;
     }
+    stopWorkers();
   }
   const info = {};
-  S.results = solve(job.board, job.ctx, job.params, info);
-  S.solveInfo = { ...info, final: true };
+  S.results = solve(base.board, base.ctx, base.params, info);
+  S.solveInfo = { ...info, final: true, threads: 1 };
   S.solving = 0;
   renderAll();
   if (S.results.length) beep();
@@ -509,12 +524,26 @@ function runSolve() {
 
 function onSolved(e) {
   const m = e.data;
-  if (!S.solving || m.id !== S.solving) return;
-  S.solveInfo = { depth: m.depth, ms: m.ms, final: m.final };
-  // 還沒算到設定的步數：不給建議，只更新進度
-  if (!m.final) { renderAll(); return; }
-  S.results = m.results;
-  if (m.final) S.solving = 0;
+  if (!S.solving || !job || m.id !== S.solving) return;
+  const ms = performance.now() - job.t0;
+  if (!m.final) {
+    // 還沒算到設定的步數：不給建議，只更新進度（最慢的那個執行緒看到第幾步）
+    job.depth[m.i] = Math.max(job.depth[m.i], m.depth);
+    S.solveInfo = { depth: Math.min(...job.depth.filter((d, k) => !job.done[k])), ms, final: false, threads: job.n };
+    renderAll();
+    return;
+  }
+  job.done[m.i] = m;
+  job.depth[m.i] = m.depth;
+  if (job.done.some((x) => !x)) {
+    // 已算完的執行緒不再拖低進度：只看還在算的那幾個
+    S.solveInfo = { depth: Math.min(...job.depth.filter((d, k) => !job.done[k])), ms, final: false, threads: job.n };
+    renderAll();
+    return;
+  }
+  S.results = mergeParts(job.done.map((x) => x.results));
+  S.solveInfo = { depth: Math.max(...job.depth), ms, final: true, threads: job.n };
+  S.solving = 0;
   if (S.altIndex >= S.results.length) S.altIndex = 0;
   renderAll();
   if (S.results.length) beep();
@@ -1135,7 +1164,7 @@ function renderAdvice() {
   const capped = si && si.final && maxD < DEFAULT_PARAMS.depth && si.depth >= maxD;
   meta.textContent = si && si.final
     ? `往後看了 ${si.depth} 步` + (capped ? `（設定的上限，預設是 ${DEFAULT_PARAMS.depth} 步）` : '')
-      + `・${(si.ms / 1000).toFixed(1)} 秒・v${VERSION}`
+      + `・${(si.ms / 1000).toFixed(1)} 秒` + (si.threads > 1 ? `（${si.threads} 核心）` : '') + `・v${VERSION}`
     : '';
   if (!res.length && S.solving) {
     card.classList.add('idle');

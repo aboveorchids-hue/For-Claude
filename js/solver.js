@@ -443,6 +443,19 @@ export function sameBoard(a, b) {
   return n >= SAME_MIN_KNOWN;
 }
 
+// 好幾個執行緒各算一部分（P.part）的結果合起來：同一個走法取看得最深、分數最高的那份
+export function mergeParts(lists) {
+  const best = new Map();
+  for (const list of lists) for (const r of list) {
+    const k = actionKey(r.action), o = best.get(k);
+    if (!o || r.depth > o.depth || (r.depth === o.depth && r.rank > o.rank)) best.set(k, r);
+  }
+  return [...best.values()].sort(byRank);
+}
+
+// 分數一樣時照產生的順序排：一個或好幾個執行緒算，順序都一樣
+const byRank = (x, y) => (y.rank - x.rank) || (x.ord - y.ord);
+
 // 主入口：回傳所有第一步行動依總分排序的結果。
 // info（選填）會寫入 {depth: 實際看了幾步, ms}；onIter(results, depth) 每算完一層呼叫一次。
 export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
@@ -453,10 +466,10 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
   const budget = Math.max(50, Number(P.timeMs) || 0);
   const maxD = Math.max(1, Math.min(16, Math.round(Number(P.depth) || 1)));
   const stable = findGroups(b).length === 0;
-  const roots = searchActions(b, ctx, P, true).map((a) => {
+  const roots = searchActions(b, ctx, P, true).map((a, ord) => {
     const r = applyAction(b, a, ctx, P, stable);
     const free = actionCost(a) === 0;
-    return { a, r, free, score: r.gain + (free ? 1 : P.discount) * potential(r.board, r.ctx, P), steps: r.steps, plan: [], depth: 1 };
+    return { a, r, free, ord, score: r.gain + (free ? 1 : P.discount) * potential(r.board, r.ctx, P), steps: r.steps, plan: [], depth: 1 };
   });
   // ctxIn.recent：最近走過的盤面（app 記的，代碼用逗號接起來）。沒合成的交換如果會回到其中一個盤面
   // （把剛剛的交換換回來、兩組交換輪流換……），等於白走，排名時扣分，避免來回換。
@@ -469,9 +482,17 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
   }
   const pen = Number(P.undoPenalty) || 0;
   const rank = (k) => k.score - (k.undo ? pen : 0);
+  const byRoot = (x, y) => (rank(y) - rank(x)) || (x.ord - y.ord);
+  // P.part = {i, n}：分給 n 個背景執行緒同時算時，這個執行緒負責第一步排名的第 i、i+n、i+2n… 個
+  // （好的第一步平均分到每個執行緒），每個執行緒深入算的名額也分成 n 份
+  const part = P.part && P.part.n > 1 ? P.part : { i: 0, n: 1 };
+  roots.sort(byRoot);
+  // 之後分數一樣時照這個順序（只看一步的排名）排，跟以前一樣，也跟分幾個執行緒無關
+  roots.forEach((k, idx) => { k.ord = idx; k.mine = idx % part.n === part.i; });
   const st = { tt: new Map(), deadline: Infinity, nodes: 0 };
   let reached = 1, lastTook = 0;
   const pack = () => roots
+    .filter((k) => k.mine || k.depth > 1)
     .map((k) => ({
       action: k.a,
       gain: k.r.gain,
@@ -485,8 +506,9 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       depth: k.depth,
       plan: k.plan.map((p) => ({ action: p.a, gain: p.r.gain, extra: p.r.extra, opened: p.r.opened, chain: p.r.chain, merges: p.r.merges })),
       rank: rank(k),
+      ord: k.ord,
     }))
-    .sort((x, y) => y.rank - x.rank);
+    .sort(byRank);
   for (let D = 2; D <= maxD; D++) {
     const t = now();
     if (D >= 3) {
@@ -494,14 +516,17 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       if (t - t0 + lastTook * 3 > budget) break;
       st.deadline = t0 + budget;
     }
-    roots.sort((x, y) => rank(y) - rank(x));
+    roots.sort(byRoot);
     // 點寶箱（不扣步數）一定深入算：步數快用完時，點開後能走多遠要看得到
-    const nb = Math.max(1, +P.rootBeam || 20);
-    // 前幾名路線裡用到的走法也一定深入算：交換常常可以調換順序，先白走一步再做的路線，
+    const nb = Math.max(1, Math.ceil((Math.max(1, +P.rootBeam || 20) - part.i) / part.n)); // 分完加起來剛好是 rootBeam，跟一個執行緒算的一樣多
+    const mine = roots.filter((k) => k.mine);
+    // 前幾名路線的下一步也一定深入算：交換常常可以調換順序，先白走一步再做的路線，
     // 跟直接做的路線一樣好；直接做的那個第一步要看得到（才會因為早合成、少打折而勝出）
     const inPlans = new Set();
-    if (D >= 3) for (const k of roots.slice(0, 5)) for (const p of k.plan) inPlans.add(actionKey(p.a));
-    const deep = D >= 3 ? roots.filter((k, i) => i < nb || k.free || inPlans.has(actionKey(k.a))) : roots;
+    // （不是這個執行緒負責的也算：合併時同一個走法取看得最深的）
+    if (D >= 3) for (const k of mine.slice(0, 5)) if (k.plan.length) inPlans.add(actionKey(k.plan[0].a));
+    const top = new Set(mine.slice(0, nb));
+    const deep = D >= 3 ? roots.filter((k) => top.has(k) || (k.mine && k.free) || inPlans.has(actionKey(k.a))) : mine;
     const next = [];
     let changed = false;
     try {
