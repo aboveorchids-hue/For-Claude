@@ -2,7 +2,7 @@ import {
   N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES,
   typeName, typeShort, typeColor, cellName,
 } from './types.js';
-import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
+import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, isDeadSpirit, discardSides, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
@@ -13,12 +13,14 @@ import { VERSION, FILES } from './version.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
-const DATA_VER = 4;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數）
+const DATA_VER = 5;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數；v5：蛋、Lv2、Lv3 的步數確認了、可以丟道具）
 const MAX_SAMPLES_PER_TYPE = 60;
 const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest', 'cascadeBonus'];
 const MAX_DIGIT_SAMPLES = 12;          // 每個數字最多留幾筆字型樣本
-// 一開始就確認過的步數規則：Lv1 每多 1 個 +3（錄影實測）、連鎖 3 次 +1、寶箱 2／10／50／250（使用者說的）
-const DEFAULT_CONFIRMED = ['ex1', 'chain3', 'chest1', 'chest2', 'chest3', 'chest4'];
+// 一開始就確認過的步數規則：Lv1 每多 1 個 +3（錄影實測）；蛋 1、Lv2 9、Lv3 27、連鎖 3 次 +1、寶箱 2／10／50／250（使用者說的）
+const DEFAULT_CONFIRMED = ['ex0', 'ex1', 'ex2', 'ex3', 'chain3', 'chest1', 'chest2', 'chest3', 'chest4'];
+// v5 才確認的規則（舊資料要補上）
+const CONFIRMED_V5 = ['ex0', 'ex2', 'ex3'];
 const BOARD_MARGIN = 20; // 棋盤圖左邊、上面留給座標文字的寬度（CSS px）
 
 const DEFAULT_SETTINGS = {
@@ -36,7 +38,7 @@ const DEFAULT_SETTINGS = {
 
 const SETTING_DEFS = [
   { section: '搜尋' },
-  { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久：iPad 上 6 步約 1 秒、10 步約 5 秒、12 步約 8 秒，再多可能要幾十秒' },
+  { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久：iPad 上 6 步約 1 秒、10 步約 5 秒、12 步約 8 秒，再多可能要幾十秒；開著丟道具時每一步多了十幾種走法，會再慢一些' },
   { key: 'workers', label: '同時用幾個核心算', min: 1, max: 8, step: 1, desc: 'iPad Pro M2 有 8 個核心；開越多算越快，但比較耗電、比較熱，遊戲也可能稍微卡一下。1 = 只用一個' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { key: 'beep', label: '算完發出提示音', type: 'bool', desc: '每次算出建議時「叮」一聲。iPad 開著靜音時聽不到' },
@@ -45,10 +47,10 @@ const SETTING_DEFS = [
   { key: 'readSteps', label: '讀遊戲畫面左上角的步數', type: 'bool', desc: '步數框的位置在「校正棋盤」調整' },
   { key: 'dawnSteps', label: '天亮時的步數', min: 0, max: 99, step: 1, desc: '步數歸零進入黑夜，天亮時刷新成這個數' },
   { section: '額外步數（每條規則第一次遇到時問你一次，確認後就固定）' },
-  { key: 'ex0', label: '合成蛋（Lv0）每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1, desc: '額外步數 =（合成數 − 3）× 這個數，等級看被合成的道具；只合 3 個不給' },
+  { key: 'ex0', label: '合成蛋（Lv0）每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1, desc: '額外步數 =（合成數 − 3）× 這個數，等級看被合成的道具；只合 3 個不給。你確認過是 1' },
   { key: 'ex1', label: '合成 Lv1 每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1, desc: '錄影實測是 3（4 個葉芽 +3、5 個火團 +6）' },
-  { key: 'ex2', label: '合成 Lv2 每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1 },
-  { key: 'ex3', label: '合成 Lv3 每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1 },
+  { key: 'ex2', label: '合成 Lv2 每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1, desc: '你確認過是 9' },
+  { key: 'ex3', label: '合成 Lv3 每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1, desc: '你確認過是 27' },
   { key: 'chain2', label: '連鎖 2 次給的步數', min: 0, max: STEP_MAX, step: 1, desc: '一次行動一共合成了幾組就算連鎖幾次：自己交換合成那組算第 1 次，同時合成兩組算 2 次，之後掉落又合成的每組再 +1。1 次不給' },
   { key: 'chain3', label: '連鎖 3 次給的步數', min: 0, max: STEP_MAX, step: 1, desc: '你確認過是 +1' },
   { key: 'chain4', label: '連鎖 4 次給的步數', min: 0, max: STEP_MAX, step: 1 },
@@ -58,6 +60,13 @@ const SETTING_DEFS = [
   { key: 'chest2', label: '點開寶箱 Lv2 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { key: 'chest3', label: '點開寶箱 Lv3 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { key: 'chest4', label: '點開寶箱 Lv4 給的步數', min: 0, max: STEP_MAX, step: 1 },
+  { section: '丟道具（最左、最右一直行和最下排往外拖，扣 1 步）' },
+  { key: 'discardMode', label: '多常建議丟道具', type: 'choice', options: [['safe', '保守'], ['mid', '中間'], ['bold', '積極'], ['off', '不丟']],
+    desc: '丟掉的道具本來可能合成，越積極越不在乎。模擬的每天平均走幾步：往後看 4 步玩 30 天，不丟 9.6、保守 11.4、中間 15.2、積極 22.2；往後看 6 步玩 10 天，不丟 13.6、保守 16.3、中間 16.3、積極 21.1。越積極，盤面上留下的高等靈獸越少，之後比較難合成 Lv4' },
+  { key: 'keepL4_0', label: '火 Lv4 至少留幾隻', min: 0, max: 36, step: 1, desc: '火、水、草、心 4 種都一樣：Lv4 不能再合成，丟掉不扣分；後期關卡要用的先留著，盤面上超過這個數的才建議丟。你自己丟了也認得出來' },
+  { key: 'keepL4_1', label: '水 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
+  { key: 'keepL4_2', label: '草 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
+  { key: 'keepL4_3', label: '心 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
   { section: '辨識' },
   { key: 'maxDist', label: '認不得的門檻', min: 0.03, max: 0.6, step: 0.01, desc: '和學過的樣本差距大於這個數，就當作看不清楚' },
   { key: 'unsureMargin', label: '不確定的門檻', min: 1, max: 2, step: 0.01, desc: '第二像的種類差距在這個倍數以內，就標黃圈' },
@@ -140,10 +149,12 @@ function load() {
     if (Array.isArray(d.digits)) {
       S.digits = d.digits.map((t) => ({ d: t.d, f: unpackFeature(t.f), h: t.h })).filter((t) => t.f.length === GLYPH_LEN);
     }
-    if (Array.isArray(d.confirmed)) S.confirmed = new Set(d.confirmed.filter((k) => STEP_KEYS.includes(k)));
+    const stored = Array.isArray(d.confirmed) ? d.confirmed.filter((k) => STEP_KEYS.includes(k)) : [];
+    if (Array.isArray(d.confirmed)) S.confirmed = new Set(stored);
     if (d.settings && ver < 3) migrateRulesV3(ver, Array.isArray(d.stepLog) && d.stepLog.length > 0);
     // v4：價值權重拿掉了（設定頁沒有的參數上面已經恢復成程式的預設值：只看步數）
     if (d.settings && ver < 4) S.migrated.push('建議改成只看「預計多賺幾步」，價值權重拿掉了；補血、放守衛處改成另外提醒');
+    if (d.settings && ver < 5) migrateStepsV5(stored);
   } catch (e) {
     console.warn('讀取儲存資料失敗', e);
   }
@@ -176,6 +187,23 @@ function migrateRulesV3(ver, hadLog) {
     msg += `；以前自動學的 ${learned.map((k) => `${STEP_LABELS[k]} ${S.settings[k]} 步`).join('、')} 還沒確認，下次遇到會再問`;
   }
   S.migrated.push(msg);
+}
+
+// v4 → v5：你確認了蛋、Lv2、Lv3 每多 1 個給的步數（1、9、27；以前的預設 2、4、5 是猜的），
+// 還沒在這頁確認過的改成確認的數字；這頁問過你、你確認了別的數字的保留。也告訴你可以丟道具了
+function migrateStepsV5(stored) {
+  const set = [], kept = [];
+  for (const k of CONFIRMED_V5) {
+    const v = DEFAULT_PARAMS[k];
+    if (stored.includes(k) && S.settings[k] !== v) { kept.push(`${STEP_LABELS[k]} ${S.settings[k]} 步`); continue; }
+    if (S.settings[k] !== v) set.push(`${STEP_LABELS[k]} ${S.settings[k]} → ${v} 步`);
+    S.settings[k] = v;
+    S.confirmed.add(k);
+  }
+  let msg = '';
+  if (set.length) msg += `額外步數照你確認的改了：${set.join('、')}`;
+  if (kept.length) msg += `${msg ? '；' : ''}你在這頁確認過的 ${kept.join('、')} 沒改（跟你說的不一樣的話請到設定改）`;
+  S.migrated.push(`${msg ? msg + '；' : ''}新增丟道具的建議（設定裡選保守、中間、積極，Lv4 每種留幾隻）`);
 }
 
 function serialize() {
@@ -582,7 +610,9 @@ function trackMove(codes) {
   const prev = S.prevStable;
   S.prevStable = { codes: Array.from(codes), key: codes.join(','), steps: null };
   if (!prev) return;
-  const hint = S.results.map((r) => actionKey(r.action)); // 上一次的建議，平手時優先
+  // 上一次的建議，平手時優先；正在看的那個選擇排第一（A1、F1 丟道具只有它是建議的才算，見 detectMove）
+  const shown = S.results[S.altIndex];
+  const hint = [shown, ...S.results.filter((r) => r !== shown)].filter(Boolean).map((r) => actionKey(r.action));
   const det = detectMove(prev.codes, codes, gameCtx(), S.settings, hint);
   if (det.kind === 'same' || det.kind === 'noise') {
     if (det.kind === 'same') {
@@ -895,11 +925,18 @@ function dirWord(a, b) {
   return Math.abs(a - b) === 1 ? '左右' : '上下';
 }
 
-function describeAction(act) {
+// 道具名稱（不知道是什麼時寫「道具」）
+const pieceName = (c) => (Number.isInteger(c) && c >= 0 && c <= OTHER ? typeName(c) : '道具');
+const curPiece = (i) => (S.cur && S.cur.codes ? S.cur.codes[i] : null);
+// 丟道具往哪邊拖：「往下」，角落「往左或往下」
+const discardWay = (i) => discardSides(i).map((s) => '往' + s).join('或');
+
+function describeAction(act, piece = curPiece(act.a)) {
   if (act.type === 'swap') return `交換 ${cellName(act.a)} ↔ ${cellName(act.b)}（${dirWord(act.a, act.b)}）`;
   if (act.type === 'heal') return `把 ${cellName(act.a)} 的治療蛋拖到巢穴補血`;
   if (act.type === 'guard') return `把 ${cellName(act.a)} 的${typeName(S.settings.foxCode)}放上${act.side === 'L' ? '左' : '右'}邊守衛處`;
   if (act.type === 'chest') return `點一下 ${cellName(act.a)} 的寶箱`;
+  if (act.type === 'discard') return `丟掉 ${cellName(act.a)} 的${pieceName(piece)}（${discardWay(act.a)}拖出去）`;
   return '';
 }
 
@@ -908,14 +945,16 @@ function shortAction(act) {
   if (act.type === 'heal') return `${cellName(act.a)} 補血`;
   if (act.type === 'guard') return `${cellName(act.a)} 守衛`;
   if (act.type === 'chest') return `${cellName(act.a)} 開寶箱`;
+  if (act.type === 'discard') return `丟 ${cellName(act.a)}`;
   return '';
 }
 
-function pastAction(act) {
+function pastAction(act, piece) {
   if (act.type === 'swap') return `交換 ${cellName(act.a)} ↔ ${cellName(act.b)}`;
   if (act.type === 'heal') return `${cellName(act.a)} 的治療蛋補血`;
   if (act.type === 'guard') return `${cellName(act.a)} 的${typeName(S.settings.foxCode)}放上${act.side === 'L' ? '左' : '右'}邊守衛處`;
   if (act.type === 'chest') return `點開 ${cellName(act.a)} 的寶箱`;
+  if (act.type === 'discard') return `丟掉 ${cellName(act.a)} 的${pieceName(piece)}`;
   return '';
 }
 
@@ -936,6 +975,10 @@ function detailText(r) {
   else if (r.action.type === 'swap') {
     const next = r.plan.find((p) => p.merges.length);
     parts.push(next ? '這步先排位置，之後才合成' : '這步不會立即合成');
+  } else if (r.action.type === 'discard') {
+    const piece = curPiece(r.action.a);
+    parts.push((isDeadSpirit(piece) ? `${pieceName(piece)} 不能再合成，丟掉不可惜` : '上面的往下掉、最上面補 1 個新道具')
+      + (r.plan.some((p) => p.merges.length) ? '，之後才合成' : ''));
   }
   const k = chainCount(r.merges);
   if (k >= 2) parts.push(`連鎖 ${k} 次`);
@@ -1087,7 +1130,7 @@ function renderMove() {
     return;
   }
   $('mvUndo').hidden = false;
-  $('mvTitle').textContent = (d.steps.length > 1 ? '上兩步：' : '上一步：') + d.steps.map((st) => pastAction(st.action)).join('，再');
+  $('mvTitle').textContent = (d.steps.length > 1 ? '上兩步：' : '上一步：') + d.steps.map((st) => pastAction(st.action, st.piece)).join('，再');
   const parts = [];
   const merges = d.steps.flatMap((st) => st.merges);
   if (merges.length) parts.push('合成 ' + describeMerges(merges));
@@ -1128,6 +1171,13 @@ function renderMove() {
   }));
   list.push({ v: 'more', text: '更多…', cls: '' });
   setButtons([lm.id, d.extra, lm.reported, choices.join(',')].join('|'), list);
+}
+
+// 設定的丟道具模式（保守／中間／積極／不丟）
+function discardModeLabel() {
+  const d = SETTING_DEFS.find((x) => x.key === 'discardMode');
+  const o = d.options.find(([v]) => v === S.settings.discardMode) || d.options.find(([v]) => v === DEFAULT_SETTINGS.discardMode);
+  return o[1];
 }
 
 // 預計多賺幾步（越後面的步驟打越多折、做出來的寶箱照留著的價值算，所以有小數）
@@ -1178,7 +1228,7 @@ function renderAdvice() {
   const capped = si && si.final && maxD < DEFAULT_PARAMS.depth && si.depth >= maxD;
   meta.textContent = si && si.final
     ? `往後看了 ${si.depth} 步` + (capped ? `（設定的上限，預設是 ${DEFAULT_PARAMS.depth} 步）` : '')
-      + `・${(si.ms / 1000).toFixed(1)} 秒` + (si.threads > 1 ? `（${si.threads} 核心）` : '') + `・v${VERSION}`
+      + `・${(si.ms / 1000).toFixed(1)} 秒` + (si.threads > 1 ? `（${si.threads} 核心）` : '') + `・丟道具：${discardModeLabel()}・v${VERSION}`
     : '';
   if (!res.length && S.solving) {
     card.classList.add('idle');
@@ -1204,19 +1254,28 @@ function renderAdvice() {
   $('adviceDetail').textContent = detailText(r);
   const keepChest = r.action.type !== 'chest' && S.cur.codes.some(isChest)
     ? '盤面上的寶箱先留著湊 3 個合成（比較划算），快沒步數時會提醒你點開。' : '';
-  // 路線只寫到第一次合成（或點寶箱）：在那之前盤面完全可以預知；之後會掉新道具，到時候再算
-  const changes = (p) => p.merges.length || p.opened || p.action.type === 'chest';
+  // 路線只寫到第一次合成（或點寶箱、丟道具）：在那之前盤面完全可以預知；之後會掉新道具，到時候再算
+  const changes = (p) => p.merges.length || p.opened || p.action.type === 'chest' || p.action.type === 'discard';
+  const dropOnly = (p) => p.action.type === 'discard' && !p.merges.length;
   let shown = [], tail;
   if (changes(r)) {
-    tail = r.action.type === 'chest' ? '點開後上面會掉新道具，下一步到時候再算。' : '這步合成後會掉新道具，下一步到時候再算。';
+    tail = r.action.type === 'chest' ? '點開後上面會掉新道具，下一步到時候再算。'
+      : dropOnly(r) ? '丟掉後最上面會補新道具，下一步到時候再算。' : '這步合成後會掉新道具，下一步到時候再算。';
   } else {
     const k = r.plan.findIndex(changes);
     shown = k >= 0 ? r.plan.slice(0, k + 1) : r.plan.slice(0, 1);
-    tail = k >= 0 ? (shown[k].action.type === 'chest' ? '' : '合成後會掉新道具，之後到時候再算。') : '往後看的步數內沒有合成。';
+    tail = k < 0 ? '往後看的步數內沒有合成。' : shown[k].action.type === 'chest' ? ''
+      : dropOnly(shown[k]) ? '丟掉後會補新道具，之後到時候再算。' : '合成後會掉新道具，之後到時候再算。';
   }
+  // 換了路線時寫出兩條各自還能多賺幾步、騰出幾格（原路線已經走掉的那步兩條都一樣，都從現在的盤面算起）。
+  // 排名也看騰出的空間（1 格新道具算 ≈ 1 步），所以步數差不多時，換路線多半是因為騰出比較多格
   const fr = res.find((x) => x.follow);
-  const route = fr ? (r === fr ? '照上一步的路線。' : (S.altIndex === 0 ? '換了路線：這條比原本的明顯好。' : '')) : '';
-  $('advicePlan').textContent = route + `這條路線預計多賺 ${fmtSteps(r.steps)}。` + (shown.length
+  const gain = `這條路線預計多賺 ${fmtSteps(r.steps)}。`;
+  const freed = (x) => x.freed + x.plan.reduce((s, p) => s + (p.freed || 0), 0);
+  const route = fr && r === fr ? '照上一步的路線。' + gain
+    : fr && S.altIndex === 0 ? `換了路線：原本的路線接下來預計多賺 ${fmtSteps(fr.steps)}、騰出 ${freed(fr)} 格，這條 ${fmtSteps(r.steps)}、騰出 ${freed(r)} 格。`
+    : gain;
+  $('advicePlan').textContent = route + (shown.length
     ? `之後：${shown.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}，騰出 ${p.freed} 格）` : '')).join(' → ')}。`
     : '') + tail + keepChest;
   const list = $('altList');
@@ -1330,6 +1389,17 @@ function drawAction(g, act, G, cellRect, center, secondary) {
     g.setLineDash([]);
     g.font = '22px -apple-system, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
     g.fillText('👆', c.x + G.cw * 0.12, c.y + G.ch * 0.12);
+    tip = c;
+  } else if (act.type === 'discard') {
+    // 往外拖出棋盤：最左一直行往左、最右一直行往右、最下排往下（角落畫左右那邊）。
+    // 垃圾桶畫在格子裡靠內側，箭頭從格子中間畫到棋盤邊
+    const c = center(act.a), side = discardSides(act.a)[0];
+    const d = side === '左' ? { x: -1, y: 0 } : side === '右' ? { x: 1, y: 0 } : { x: 0, y: 1 };
+    const to = side === '左' ? { x: G.x0 + 1, y: c.y } : side === '右' ? { x: G.x0 + G.bw - 1, y: c.y } : { x: c.x, y: G.y0 + G.bh - 1 };
+    arrow(g, c, to, color, secondary, false);
+    g.setLineDash([]);
+    g.font = '18px -apple-system, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('🗑️', c.x - d.x * G.cw * 0.22, c.y - d.y * G.ch * 0.22);
     tip = c;
   } else {
     const c = center(act.a);
@@ -1860,6 +1930,15 @@ function renderSettings() {
       }
       input.value = String(S.settings[d.key] ?? DEFAULT_FOX);
       input.addEventListener('change', () => { S.settings[d.key] = Number(input.value); settingsChanged(); });
+    } else if (d.type === 'choice') {
+      input = document.createElement('select');
+      for (const [v, t] of d.options) {
+        const o = document.createElement('option');
+        o.value = v; o.textContent = t;
+        input.appendChild(o);
+      }
+      input.value = String(S.settings[d.key] ?? DEFAULT_SETTINGS[d.key]);
+      input.addEventListener('change', () => { S.settings[d.key] = input.value; settingsChanged(); });
     } else {
       input = document.createElement('input');
       input.type = 'number';
@@ -2016,7 +2095,7 @@ function bind() {
     S.digits = []; S.ask = null; save(); renderSettings();
   });
   $('clearStepLog').addEventListener('click', () => {
-    if (!confirm('額外步數恢復預設值，只保留一開始就確認過的規則（Lv1 每多 1 個 +3、連鎖 3 次 +1、寶箱 2／10／50／250），其他之後重新問你。確定嗎？')) return;
+    if (!confirm('額外步數恢復預設值，只保留一開始就確認過的規則（蛋、Lv1、Lv2、Lv3 每多 1 個 +1／+3／+9／+27、連鎖 3 次 +1、寶箱 2／10／50／250），其他之後重新問你。確定嗎？')) return;
     S.confirmed = new Set(DEFAULT_CONFIRMED);
     for (const k of STEP_KEYS) S.settings[k] = DEFAULT_SETTINGS[k];
     save(); renderSettings(); S.solvedKey = '';

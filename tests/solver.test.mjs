@@ -1,6 +1,6 @@
 // 用錄影裡實際出現過的盤面驗證規則與搜尋。執行：node tests/solver.test.mjs
 import assert from 'node:assert/strict';
-import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, sameBoard, potential, actionKey, DEFAULT_PARAMS } from '../js/solver.js';
+import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, sameBoard, potential, actionKey, listActions, discardSides, DISCARD_MODES, DEFAULT_PARAMS } from '../js/solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS } from '../js/learn.js';
 import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, cellName } from '../js/types.js';
 
@@ -78,8 +78,8 @@ test('B2↔B3 湊 4 個葉芽 → +3 步', () => {
   assert.equal(r.extra, 3);
 });
 
-test('65.3 秒盤面：前兩步內做 B2↔B3（湊 4 個葉芽 +3），騰出 3 格', () => {
-  const res = solve(board653, { hp: 5, maxHp: 5 }, { timeMs: 1e9 });
+test('65.3 秒盤面（不丟道具）：前兩步內做 B2↔B3（湊 4 個葉芽 +3），騰出 3 格', () => {
+  const res = solve(board653, { hp: 5, maxHp: 5 }, { timeMs: 1e9, discardMode: 'off' });
   console.log('   前三名:', res.slice(0, 3).map((r) => `${fmt(r.action)} 預計 +${r.steps.toFixed(2)} 步`).join(' | '));
   const top = res[0];
   assert.ok(fmt(top.action) === 'B2↔B3' || (top.plan[0] && fmt(top.plan[0].action) === 'B2↔B3'), '第一或第二步是 B2↔B3');
@@ -476,9 +476,9 @@ const boardSpace = parse([
 ]);
 const ctxSpace = { hp: 5, maxHp: 5, stepsLeft: 5 };
 
-test('空格價值：沒有步數可賺時先合成騰出空間（C6↔D6 合 3 個橘蛋），不是一直換位置', () => {
-  const old = solve(boardSpace, ctxSpace, { depth: 6, timeMs: 1e9, wFresh: 0 })[0];
-  const top = solve(boardSpace, ctxSpace, { depth: 6, timeMs: 1e9 })[0];
+test('空格價值（不丟道具）：沒有步數可賺時先合成騰出空間（C6↔D6 合 3 個橘蛋），不是一直換位置', () => {
+  const old = solve(boardSpace, ctxSpace, { depth: 6, timeMs: 1e9, wFresh: 0, discardMode: 'off' })[0];
+  const top = solve(boardSpace, ctxSpace, { depth: 6, timeMs: 1e9, discardMode: 'off' })[0];
   const merges = (r) => (r.merges.length ? 1 : 0) + r.plan.filter((p) => p.merges.length).length;
   console.log(`   以前：${fmt(old.action)}，路線合成 ${merges(old)} 次｜現在：${fmt(top.action)}，騰出 ${top.freed} 格，路線合成 ${merges(top)} 次`);
   assert.equal(merges(old), 0, '以前：6 步都沒合成');
@@ -515,6 +515,112 @@ test('照著上一個建議走了（盤面一樣）：原路線的下一步差�
   const far = res.find((x) => res[0].rank - x.rank > DEFAULT_PARAMS.followBonus + 0.05);
   const sw = solve(boardSpace, { ...ctxSpace, follow: { board: key, next: actionKey(far.action) } }, P);
   assert.equal(fmt(sw[0].action), fmt(res[0].action), '差太多就換路線');
+});
+
+// ---------- 丟道具（最左、最右一直行和最下排往外丟，扣 1 步） ----------
+const boardDiag = parse([
+  '治療蛋 水滴 橘蛋 綠蛋 金元寶 葉芽',
+  '水滴 橘蛋 綠蛋 金元寶 葉芽 水殼',
+  '橘蛋 綠蛋 金元寶 葉芽 水殼 火團',
+  '綠蛋 金元寶 葉芽 水殼 火團 粉靈',
+  '金元寶 葉芽 水殼 火團 粉靈 水滴',
+  '葉芽 水殼 火團 粉靈 水滴 橘蛋',
+]);
+const L4 = { 火: code(FIRE, 4), 水: code(WATER, 4), 草: code(GRASS, 4), 心: code(PINK, 4) };
+const discards = (b, P = DEFAULT_PARAMS) => listActions(b, hp5, P).filter((a) => a.type === 'discard').map((a) => cellName(a.a)).sort();
+
+test('丟道具：最左、最右一直行和最下排都可以丟；寶箱、看不清楚的不丟；關掉就不建議', () => {
+  assert.deepEqual(discards(boardDiag), ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'B6', 'C6', 'D6', 'E6', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6']);
+  const b = Int8Array.from(boardDiag); b[at('B6')] = T.寶箱; b[at('C6')] = UNKNOWN;
+  assert.equal(discards(b).length, 14);
+  assert.ok(!discards(b).includes('B6') && !discards(b).includes('C6'));
+  assert.deepEqual(discards(boardDiag, { ...DEFAULT_PARAMS, discardMode: 'off' }), []);
+  assert.deepEqual(discardSides(at('A6')), ['左', '下']);
+  assert.deepEqual(discardSides(at('F1')), ['右']);
+  assert.deepEqual(discardSides(at('C6')), ['下']);
+});
+
+test('丟道具：上面的往下掉、最上面補新道具；扣 1 步、騰出 1 格；丟掉的道具扣分（保守 > 中間 > 積極）', () => {
+  const ctx = { hp: 5, maxHp: 5, stepsLeft: 5 };
+  const r = applyAction(boardDiag, { type: 'discard', a: at('C6') }, ctx, DEFAULT_PARAMS);
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((k) => r.board[at('C' + k)]), [UNKNOWN, T.橘蛋, T.綠蛋, T.金元寶, T.葉芽, T.水殼]);
+  assert.equal(r.ctx.stepsLeft, 4);
+  assert.equal(r.freed, 1);
+  assert.equal(r.merges.length, 0);
+  assert.equal(DEFAULT_PARAMS.discardMode, 'mid');
+  assert.ok(DISCARD_MODES.safe > DISCARD_MODES.mid && DISCARD_MODES.mid > DISCARD_MODES.bold);
+  for (const m of ['safe', 'mid', 'bold']) {
+    const o = applyAction(boardDiag, { type: 'discard', a: at('C6') }, ctx, { ...DEFAULT_PARAMS, discardMode: m });
+    assert.ok(Math.abs(o.gain + DISCARD_MODES[m]) < 1e-9, m);
+  }
+  // 最左一直行中間那格：只有上面的往下掉，下面的不動
+  const a = applyAction(boardDiag, { type: 'discard', a: at('A3') }, ctx, DEFAULT_PARAMS);
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((k) => a.board[at('A' + k)]), [UNKNOWN, T.治療蛋, T.水滴, T.綠蛋, T.金元寶, T.葉芽]);
+});
+
+test('丟道具：丟掉後上面掉下來湊成 3 個也會合成', () => {
+  const b = Int8Array.from(boardDiag); b[at('A3')] = T.葉芽; b[at('A4')] = T.葉芽;
+  const r = applyAction(b, { type: 'discard', a: at('A5') }, { hp: 5, maxHp: 5 }, DEFAULT_PARAMS);
+  assert.equal(r.merges.length, 1);
+  assert.equal(r.merges[0].n, 3);
+  assert.equal(r.merges[0].result, T.葉苞);
+  assert.equal(r.freed, 3, '丟掉 1 格 + 合 3 個留 1 個');
+});
+
+test('Lv4 每種留幾隻：多出來的才建議丟，丟 Lv4 不扣分', () => {
+  const b = Int8Array.from(boardDiag); b[at('A1')] = L4.火; b[at('F6')] = L4.火; b[at('A6')] = L4.水;
+  const has = (P, ...cells) => cells.every((c) => discards(b, { ...DEFAULT_PARAMS, ...P }).includes(c));
+  const none = (P, ...cells) => cells.every((c) => !discards(b, { ...DEFAULT_PARAMS, ...P }).includes(c));
+  assert.ok(has({}, 'A1', 'F6', 'A6'), '預設每種留 0 隻：都可以丟');
+  assert.ok(has({ keepL4_0: 1 }, 'A1', 'F6', 'A6'), '火 Lv4 有 2 隻、留 1 隻：還可以丟 1 隻');
+  assert.ok(none({ keepL4_0: 2, keepL4_1: 1 }, 'A1', 'F6', 'A6'), '火留 2 隻、水留 1 隻：都不丟');
+  assert.ok(has({ keepL4_0: 2 }, 'A6') && none({ keepL4_0: 2 }, 'A1', 'F6'), '只留火：水的照丟');
+  const r = applyAction(b, { type: 'discard', a: at('F6') }, { hp: 5, maxHp: 5 }, { ...DEFAULT_PARAMS, discardMode: 'safe' });
+  assert.equal(r.merges.length, 0);
+  assert.equal(r.gain, 0, 'Lv4 不能再合成，丟掉不扣分');
+  assert.ok(!listActions(r.board, hp5, { ...DEFAULT_PARAMS, keepL4_0: 1 }).some((a) => a.type === 'discard' && a.a === at('A1')), '丟掉 1 隻後只剩 1 隻：留著');
+});
+
+test('丟道具的模式：越積極，建議的路線裡丟越多；關掉就完全不丟', () => {
+  const count = (mode) => {
+    const top = solve(boardSpace, ctxSpace, { depth: 4, timeMs: 1e9, discardMode: mode })[0];
+    return [top.action, ...top.plan.map((p) => p.action)].filter((a) => a.type === 'discard').length;
+  };
+  const c = Object.fromEntries(['off', 'safe', 'mid', 'bold'].map((m) => [m, count(m)]));
+  console.log('   路線裡丟幾次:', JSON.stringify(c));
+  assert.equal(c.off, 0);
+  assert.ok(c.safe <= c.mid && c.mid <= c.bold && c.bold >= 1, JSON.stringify(c));
+});
+
+test('認上一步：認得出丟道具（丟道具的建議關掉、或丟了設定要留著的 Lv4 也一樣）', () => {
+  const r = applyAction(boardDiag, { type: 'discard', a: at('C6') }, hp5, DEFAULT_PARAMS);
+  const next = fillUnknown(r.board);
+  for (const P of [DEFAULT_PARAMS, { ...DEFAULT_PARAMS, discardMode: 'off' }]) {
+    const d = detectMove(boardDiag, next, hp5, P);
+    assert.equal(d.kind, 'move');
+    assert.deepEqual(d.steps.map((s) => fmt(s.action)), ['discard C6']);
+    assert.equal(d.cost, 1);
+    assert.equal(d.extra, 0);
+  }
+  const b = Int8Array.from(boardDiag); b[at('F6')] = L4.火;
+  const r4 = applyAction(b, { type: 'discard', a: at('F6') }, hp5, DEFAULT_PARAMS);
+  const d4 = detectMove(b, fillUnknown(r4.board), hp5, { ...DEFAULT_PARAMS, keepL4_0: 5 });
+  assert.equal(d4.kind, 'move');
+  assert.equal(fmt(d4.steps[0].action), 'discard F6');
+});
+
+test('認上一步：A1、F1 丟掉只有那 1 格會變，建議的是這一步才算，不然當作辨識誤差', () => {
+  const next = Int8Array.from(boardDiag); next[at('F1')] = T.水滴;
+  assert.equal(detectMove(boardDiag, next, hp5, DEFAULT_PARAMS).kind, 'noise');
+  const d = detectMove(boardDiag, next, hp5, DEFAULT_PARAMS, [actionKey({ type: 'discard', a: at('F1') })]);
+  assert.equal(d.kind, 'move');
+  assert.equal(fmt(d.steps[0].action), 'discard F1');
+});
+
+test('額外步數預設照使用者確認的：Lv0 1、Lv1 3、Lv2 9、Lv3 27', () => {
+  assert.deepEqual(['ex0', 'ex1', 'ex2', 'ex3'].map((k) => DEFAULT_PARAMS[k]), [1, 3, 9, 27]);
+  assert.equal(predictExtra(feat({ ex0: 2 }), DEFAULT_PARAMS), 2);
+  assert.equal(predictExtra(feat({ ex3: 1 }), DEFAULT_PARAMS), 27);
 });
 
 console.log(`\n${pass} 項通過`);

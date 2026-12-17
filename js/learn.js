@@ -61,6 +61,7 @@ function makeStep(board, act, r) {
     merges: r.merges,
     extra: r.extra,
     chestLevel: act.type === 'chest' ? levelOf(board[act.a]) : 0,
+    piece: board[act.a], // 動到的道具（「丟掉 C6 的水龜」用）
   };
 }
 
@@ -83,7 +84,14 @@ export function detectMove(prev, next, ctx, P, hint = []) {
   };
 
   let best = null;
-  const first = listActions(prev, dctx, P, true).map((a) => ({ a, r: applyAction(prev, a, dctx, P) }));
+  // 丟道具什麼都算（使用者可能自己丟了設定要留著的 Lv4，或丟道具的建議關掉了）。
+  // 但最左、最右一直行最上面那格（A1、F1）丟掉時只有那 1 格會變，跟辨識錯 1 格分不出來
+  // （又在守衛處正下方，常被動畫擋到）：建議的就是這一步才算
+  const AP = { ...P, discardAny: true };
+  const lone = (a) => a.type === 'discard' && a.a < N;
+  const first = listActions(prev, dctx, AP, true)
+    .filter((a) => !lone(a) || rank.get(actionKey(a)) === 0)
+    .map((a) => ({ a, r: applyAction(prev, a, dctx, P) }));
   for (const k of first) {
     const c = compare(k.r.board, next);
     const cand = { ...c, rank: rank.has(actionKey(k.a)) ? rank.get(actionKey(k.a)) : 1e9, steps: [makeStep(prev, k.a, k.r)] };
@@ -96,7 +104,8 @@ export function detectMove(prev, next, ctx, P, hint = []) {
   if (none.mis > SINGLE_TOL && (!okSingle || best.mis >= 2)) {
     let pair = null;
     for (const k of first) {
-      for (const a2 of listActions(k.r.board, dctx, P, true)) {
+      for (const a2 of listActions(k.r.board, dctx, AP, true)) {
+        if (lone(a2)) continue;
         const r2 = applyAction(k.r.board, a2, dctx, P);
         const c = compare(r2.board, next);
         if (c.mis > PAIR_TOL) continue;

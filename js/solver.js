@@ -2,19 +2,20 @@
 //
 // 規則（根據玩法說明和錄影整理）：
 // - 每次行動扣 1 步：交換上下左右相鄰的兩格（不必湊成三消）、
-//   把最上排的治療蛋拖到巢穴補血、把守衛處正下方（最上排最左或最右）的雪靈狐放上守衛處。
+//   把最上排的治療蛋拖到巢穴補血、把守衛處正下方（最上排最左或最右）的雪靈狐放上守衛處、
+//   把最左一直行、最右一直行或最下排的道具往外丟掉（上面的往下掉，最上面補新道具；使用者說的）。
 // - 點一下寶箱：寶箱消失、給步數，不扣步數（使用者回報：Lv1 +2、Lv2 +10、Lv3 +50、Lv4 +250）。
 //   步數歸零就天黑，所以要在用掉最後一步之前點開。
 // - 同一橫排或直行 3 個以上相同道具會合成 1 個高一級的道具，
 //   落在交換過去的那一格；其餘格子空出，上方道具往下掉，最上面補新道具（無法預知）。
 // - 額外步數：(合成數量 − 3) × 每多 1 個的步數，依被合成的道具等級而定（蛋 = Lv0）。
-//   預設 Lv0 2、Lv1 3、Lv2 4、Lv3 5；錄影實測：4 個葉芽(Lv1) +3、5 個火團(Lv1) +6。
+//   使用者確認：Lv0 1、Lv1 3、Lv2 9、Lv3 27；錄影實測：4 個葉芽(Lv1) +3、5 個火團(Lv1) +6。
 //   金元寶合成寶箱本身不給步數，要點開才給。
 //   連鎖：一次行動裡一共合成了幾組（自己交換那次算第 1 次，同時合成兩組算 2 次，
 //   之後掉落又合成的每一組再 +1）。1 次不加、3 次 +1（使用者確認），其他第一次遇到時問使用者。
 
 import {
-  N, EMPTY, UNKNOWN, HEAL_EGG, DEFAULT_FOX, GOLD, MAX_LEVEL,
+  N, EMPTY, UNKNOWN, OTHER, HEAL_EGG, DEFAULT_FOX, GOLD, MAX_LEVEL,
   isMatchable, lineageOf, levelOf,
 } from './types.js';
 
@@ -25,7 +26,7 @@ export const DEFAULT_PARAMS = {
   rootBeam: 20,        // 看 3 步以上時，第一步只深入算前幾名
   discount: 0.85,      // 越後面的步驟越不確定（會有新道具掉下來）
   // 額外步數：合成數量每多 1 個（超過 3 個的部分）給的步數，依被合成的道具等級
-  ex0: 2, ex1: 3, ex2: 4, ex3: 5,
+  ex0: 1, ex1: 3, ex2: 9, ex3: 27, // 使用者確認（一級是前一級的 3 倍）
   // 連鎖 k 次（一次行動合成了 k 組，自己那次算第 1 組）給的步數；6 = 6 次以上
   chain2: 0, chain3: 1, chain4: 1, chain5: 1, chain6: 2,
   // 點開寶箱給的步數（使用者回報）
@@ -53,7 +54,34 @@ export const DEFAULT_PARAMS = {
   // 別的路線要明顯比較好才換，免得每一步都換方向、準備好的又不用
   followBonus: 0.3,
   foxCode: DEFAULT_FOX,
+  // 丟道具（最左、最右一直行和最下排往外丟，扣 1 步）：discardMode 決定多常丟（見 DISCARD_MODES）。
+  // 丟掉的道具本身也有價值（之後可能合成），所以每丟 1 個扣這麼多分；不能再合成的 Lv4 不扣。
+  discardMode: 'mid',
+  // 火、水、草、心 Lv4 每種至少留幾隻（後期關卡會用到）：多出來的才建議丟
+  keepL4_0: 0, keepL4_1: 0, keepL4_2: 0, keepL4_3: 0,
 };
+
+// 丟掉 1 個道具扣幾分（越小越常丟）。用模擬遊戲（使用者確認的額外步數、16 局）比較每天平均走幾步：
+// 往後看 4 步連續玩 30 天：不丟 9.6；1 → 11.4、0.7 → 15.2、0.5 → 22.2（天黑時盤上的 Lv3：3.9 → 4.6、3.7、0.7）
+// 往後看 6 步玩 10 天：不丟 13.6；1 → 16.3、0.7 → 16.3、0.5 → 21.1（每天丟 0.5、1.7、3.7 個；Lv3：6.0 → 4.7、2.2、1.3）
+export const DISCARD_MODES = { safe: 1, mid: 0.7, bold: 0.5 };
+export const discardPenalty = (P) => (P.discardMode === 'off' ? null : DISCARD_MODES[P.discardMode] ?? DISCARD_MODES.mid);
+
+// 可以丟道具的格子：最左一直行、最右一直行、最下排
+export const DISCARD_CELLS = [];
+for (let i = 0; i < N * N; i++) if (i % N === 0 || i % N === N - 1 || i >= N * (N - 1)) DISCARD_CELLS.push(i);
+
+// 不能再合成的靈獸（Lv4，寶箱除外）
+export const isDeadSpirit = (c) => c >= 0 && c < 25 && levelOf(c) === MAX_LEVEL && lineageOf(c) !== GOLD;
+
+// 往哪邊丟：最左一直行往左、最右一直行往右、最下排往下（角落兩邊都可以）
+export function discardSides(i) {
+  const c = i % N, r = Math.floor(i / N), s = [];
+  if (c === 0) s.push('左');
+  if (c === N - 1) s.push('右');
+  if (r === N - 1) s.push('下');
+  return s;
+}
 
 // ctx: { hp, maxHp, guardL, guardR, stepsLeft }
 export function makeCtx(o = {}) {
@@ -248,6 +276,20 @@ export function listActions(b, ctx, P, withChests = false) {
   if (!ctx.guardL && b[0] === P.foxCode) acts.push({ type: 'guard', a: 0, side: 'L' });
   if (!ctx.guardR && b[N - 1] === P.foxCode) acts.push({ type: 'guard', a: N - 1, side: 'R' });
   if (withChests) for (let i = 0; i < N * N; i++) if (isChest(b[i])) acts.push({ type: 'chest', a: i });
+  // 丟道具：寶箱不丟（點開不扣步數還給步數）；看不清楚、其他的不丟；Lv4 每種留夠 keepL4_* 隻，多的才丟。
+  // P.discardAny：認上一步用，什麼都算（使用者可能自己丟了留著的 Lv4）
+  if (P.discardAny || discardPenalty(P) != null) {
+    let l4 = null;
+    for (const i of DISCARD_CELLS) {
+      const v = b[i];
+      if (v < 0 || v === OTHER || isChest(v)) continue;
+      if (isDeadSpirit(v) && !P.discardAny) {
+        if (!l4) { l4 = [0, 0, 0, 0]; for (let k = 0; k < N * N; k++) if (isDeadSpirit(b[k])) l4[lineageOf(b[k])]++; }
+        if (l4[lineageOf(v)] <= (Number(P['keepL4_' + lineageOf(v)]) || 0)) continue;
+      }
+      acts.push({ type: 'discard', a: i });
+    }
+  }
   return acts;
 }
 
@@ -306,6 +348,10 @@ export function applyAction(b, act, ctx, P, stable = false) {
     openedCode = b[act.a];
     opened = chestReward(openedCode, P);
     nb[act.a] = EMPTY;
+  } else if (act.type === 'discard') {
+    // 丟掉的道具本身的價值（之後可能合成）；Lv4 不能再合成，不扣
+    if (!isDeadSpirit(b[act.a])) gain -= discardPenalty(P) ?? DISCARD_MODES.safe;
+    nb[act.a] = EMPTY;
   }
   if (act.type !== 'swap') gravity(nb);
 
@@ -331,7 +377,7 @@ export function applyAction(b, act, ctx, P, stable = false) {
     gain -= P.wHeartKeep * (short(heartsAfter) - short(heartsBefore));
   }
   if (nctx.stepsLeft != null) nctx.stepsLeft = nctx.stepsLeft - actionCost(act) + extra;
-  // 騰出幾格（會掉幾個新道具）：每組合成 n 個留下 1 個；點開寶箱、補血、放守衛處各空出 1 格
+  // 騰出幾格（會掉幾個新道具）：每組合成 n 個留下 1 個；點開寶箱、補血、放守衛處、丟道具各空出 1 格
   let freed = act.type === 'swap' ? 0 : 1;
   for (const m of res.merges) freed += m.n - 1;
   return { board: res.board, ctx: nctx, gain, steps, extra, merges: res.merges, opened, chain: res.chain, freed };
