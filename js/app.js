@@ -2,7 +2,7 @@ import {
   N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES,
   typeName, typeShort, typeColor, cellName,
 } from './types.js';
-import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, isDeadSpirit, discardSides, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
+import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, isDeadSpirit, discardSides, keepRoute, followOrder, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
@@ -13,7 +13,7 @@ import { VERSION, FILES } from './version.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
-const DATA_VER = 5;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數；v5：蛋、Lv2、Lv3 的步數確認了、可以丟道具）
+const DATA_VER = 6;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數；v5：蛋、Lv2、Lv3 的步數確認了、可以丟道具；v6：照一開始的路線走到合成）
 const MAX_SAMPLES_PER_TYPE = 60;
 const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest', 'cascadeBonus'];
 const MAX_DIGIT_SAMPLES = 12;          // 每個數字最多留幾筆字型樣本
@@ -42,6 +42,7 @@ const SETTING_DEFS = [
   { key: 'workers', label: '同時用幾個核心算', min: 1, max: 8, step: 1, desc: 'iPad Pro M2 有 8 個核心；開越多算越快，但比較耗電、比較熱，遊戲也可能稍微卡一下。1 = 只用一個' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { key: 'beep', label: '算完發出提示音', type: 'bool', desc: '每次算出建議時「叮」一聲。iPad 開著靜音時聽不到' },
+  { key: 'lockRoute', label: '一定照一開始的路線走到合成', type: 'bool', desc: '照著建議走、盤面跟預計的一樣時，一直照一開始的路線走到合成（或丟道具、點寶箱）那一步，掉了新道具才重新算。關掉時，別的路線明顯比較好就會換。模擬（往後看 6 步、丟道具中間、玩 10 天）：開著每天平均走 14.0 步、關掉 16.3 步——照著走一步後重新算，多看到一步、搜得更廣，常常找到更好的路線，鎖住就錯過了' },
   { section: '剩餘步數' },
   { key: 'trackSteps', label: '自動追蹤剩餘步數', type: 'bool', desc: '關掉時不讀畫面上的步數、不自動扣步數，建議也不管剩幾步（建議卡片最上面也可以切換）' },
   { key: 'readSteps', label: '讀遊戲畫面左上角的步數', type: 'bool', desc: '步數框的位置在「校正棋盤」調整' },
@@ -61,8 +62,8 @@ const SETTING_DEFS = [
   { key: 'chest3', label: '點開寶箱 Lv3 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { key: 'chest4', label: '點開寶箱 Lv4 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { section: '丟道具（最左、最右一直行和最下排往外拖，扣 1 步）' },
-  { key: 'discardMode', label: '多常建議丟道具', type: 'choice', options: [['safe', '保守'], ['mid', '中間'], ['bold', '積極'], ['off', '不丟']],
-    desc: '丟掉的道具本來可能合成，越積極越不在乎。模擬的每天平均走幾步：往後看 4 步玩 30 天，不丟 9.6、保守 11.4、中間 15.2、積極 22.2；往後看 6 步玩 10 天，不丟 13.6、保守 16.3、中間 16.3、積極 21.1。越積極，盤面上留下的高等靈獸越少，之後比較難合成 Lv4' },
+  { key: 'discardMode', label: '多常建議丟道具', type: 'choice', options: [['safe', '保守'], ['mid', '中間'], ['bold', '積極'], ['max', '最積極'], ['off', '不丟']],
+    desc: '丟掉的道具本來可能合成，越積極越不在乎。模擬的每天平均走幾步：往後看 4 步玩 30 天，不丟 9.6、保守 11.4、中間 15.2、積極 22.2；往後看 6 步玩 10 天，不丟 13.6、保守 16.3、中間 16.3、積極 21.1、最積極 37.8（每天丟 9.4 個，其中 Lv2 4.0 個；有 35/160 天走到模擬的上限 80 步，實際可能更多）。越積極，盤面上留下的高等靈獸越少（天黑時的 Lv3：不丟 6.0、中間 2.2、積極 1.3、最積極 0.4），之後比較難合成 Lv4' },
   { key: 'keepL4_0', label: '火 Lv4 至少留幾隻', min: 0, max: 36, step: 1, desc: '火、水、草、心 4 種都一樣：Lv4 不能再合成，丟掉不扣分；後期關卡要用的先留著，盤面上超過這個數的才建議丟。你自己丟了也認得出來' },
   { key: 'keepL4_1', label: '水 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
   { key: 'keepL4_2', label: '草 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
@@ -103,7 +104,8 @@ const S = {
   lastMove: null,        // 剛剛偵測到的行動（見 trackMove）
   confirmed: new Set(DEFAULT_CONFIRMED), // 確認過的額外步數規則（之後固定，不再自動改）
   recent: [],            // 最近走過的盤面（見 rememberBoard）
-  follow: [],            // 照建議走（沒合成）後預計的盤面和路線的下一步（見 rememberFollow）
+  follow: [],            // 看過的建議照著走的話預計的盤面和路線的下一步（見 rememberFollow）
+  routeId: null,         // 正在看的那條路線（S.follow 裡的編號）
   dark: null,            // 棋盤被蓋住的期間 {since, steps}
   note: null,            // 'newday' | 'check'
   // 讀畫面上的步數
@@ -155,6 +157,10 @@ function load() {
     // v4：價值權重拿掉了（設定頁沒有的參數上面已經恢復成程式的預設值：只看步數）
     if (d.settings && ver < 4) S.migrated.push('建議改成只看「預計多賺幾步」，價值權重拿掉了；補血、放守衛處改成另外提醒');
     if (d.settings && ver < 5) migrateStepsV5(stored);
+    if (d.settings && ver < 6) {
+      S.migrated.push('照著建議走時，會一直照一開始的路線走到合成（或丟道具、點寶箱），掉了新道具才重新算（設定裡可以關）'
+        + (ver === 5 ? '；丟道具多了「最積極」' : ''));
+    }
   } catch (e) {
     console.warn('讀取儲存資料失敗', e);
   }
@@ -203,7 +209,7 @@ function migrateStepsV5(stored) {
   let msg = '';
   if (set.length) msg += `額外步數照你確認的改了：${set.join('、')}`;
   if (kept.length) msg += `${msg ? '；' : ''}你在這頁確認過的 ${kept.join('、')} 沒改（跟你說的不一樣的話請到設定改）`;
-  S.migrated.push(`${msg ? msg + '；' : ''}新增丟道具的建議（設定裡選保守、中間、積極，Lv4 每種留幾隻）`);
+  S.migrated.push(`${msg ? msg + '；' : ''}新增丟道具的建議（設定裡選保守、中間、積極、最積極，Lv4 每種留幾隻）`);
 }
 
 function serialize() {
@@ -524,20 +530,18 @@ function stopWorkers() {
   workers = [];
 }
 
-// 照著建議走、沒合成時，下一個盤面就是 r.after（完全可以預知）。記下來，下一次計算時如果盤面真的是它，
-// 原路線的下一步排名加分（solver 的 followBonus）：別的路線要明顯比較好才換，免得每一步都換方向
-const FOLLOW_KEEP = 6;
+// 照著建議走、還沒掉新道具（合成、丟道具、點寶箱）之前，之後的盤面完全可以預知。顯示建議時把路線上每個
+// 預知的盤面和那時路線的下一步記下來（solver 的 routeOf）：之後盤面真的是其中一個（使用者照著走了），
+// 就一定照一開始的路線走到掉新道具那一步（設定 lockRoute；關掉時只加 followBonus，別的路線明顯比較好才換）。
+// 看過的選擇都記著（點了別的選擇再照原本的走也認得），正在看的那條優先
+let routeSeq = 0;
 function rememberFollow(r) {
-  if (!r || r.action.type !== 'swap' || r.merges.length || !r.plan || !r.plan.length || !r.after) return;
-  const board = Array.from(r.after).join(',');
-  S.follow = S.follow.filter((f) => f.board !== board);
-  S.follow.push({ board, next: actionKey(r.plan[0].action) });
-  if (S.follow.length > FOLLOW_KEEP) S.follow.shift();
+  ({ follow: S.follow, active: S.routeId } = keepRoute(S.follow, r, ++routeSeq));
 }
 
 function runSolve() {
   if (!S.cur || !S.cur.codes) return;
-  const base = { board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent], follow: [...S.follow] }, params: { ...S.settings, timeMs: Infinity } }; // 不限時間：一定算到設定的步數
+  const base = { board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent], follow: followOrder(S.follow, S.routeId) }, params: { ...S.settings, timeMs: Infinity } }; // 不限時間：一定算到設定的步數
   S.results = []; S.altIndex = 0; S.solveInfo = null;
   if (workerOk) {
     // 上一個還沒算完的盤面已經過時：直接停掉重開
@@ -1267,12 +1271,15 @@ function renderAdvice() {
     tail = k < 0 ? '往後看的步數內沒有合成。' : shown[k].action.type === 'chest' ? ''
       : dropOnly(shown[k]) ? '丟掉後會補新道具，之後到時候再算。' : '合成後會掉新道具，之後到時候再算。';
   }
-  // 換了路線時寫出兩條各自還能多賺幾步、騰出幾格（原路線已經走掉的那步兩條都一樣，都從現在的盤面算起）。
+  // 照一開始的路線走（還沒走到掉新道具那一步）：寫出這是路線的第幾步。
+  // 沒鎖住、換了路線時寫出兩條各自還能多賺幾步、騰出幾格（原路線已經走掉的那步兩條都一樣，都從現在的盤面算起）。
   // 排名也看騰出的空間（1 格新道具算 ≈ 1 步），所以步數差不多時，換路線多半是因為騰出比較多格
   const fr = res.find((x) => x.follow);
   const gain = `這條路線預計多賺 ${fmtSteps(r.steps)}。`;
   const freed = (x) => x.freed + x.plan.reduce((s, p) => s + (p.freed || 0), 0);
-  const route = fr && r === fr ? '照上一步的路線。' + gain
+  const route = r.lock ? `照一開始的路線：第 ${r.lock.pos + 1}／${r.lock.len + 1} 步。` + gain
+    : fr && fr.lock ? `（一開始的路線是第 ${res.indexOf(fr) + 1} 選擇）` + gain
+    : fr && r === fr ? '照上一步的路線。' + gain
     : fr && S.altIndex === 0 ? `換了路線：原本的路線接下來預計多賺 ${fmtSteps(fr.steps)}、騰出 ${freed(fr)} 格，這條 ${fmtSteps(r.steps)}、騰出 ${freed(r)} 格。`
     : gain;
   $('advicePlan').textContent = route + (shown.length

@@ -53,6 +53,11 @@ export const DEFAULT_PARAMS = {
   // 照著上一個建議走了（沒合成，盤面跟預計的一樣）：原路線的下一步排名時加這麼多分，
   // 別的路線要明顯比較好才換，免得每一步都換方向、準備好的又不用
   followBonus: 0.3,
+  // 一定照一開始的路線走到第一次掉新道具（合成、丟道具、點寶箱）為止：盤面跟預計的一樣時不換路線（見 routeOf）。
+  // false = 只加 followBonus（別的路線明顯比較好就換）。模擬（往後看 6 步、丟道具中間、10 天、16 局）：
+  // true 每天平均走 13.96 步、false 16.30 步（−2.34 ± 1.00，16 局裡 10 局比較少）：照著走一步後重新算，
+  // 多看到一步、第一步也搜得比較廣，常常找到更好的路線。使用者要一定照原路線走，所以預設 true
+  lockRoute: true,
   foxCode: DEFAULT_FOX,
   // 丟道具（最左、最右一直行和最下排往外丟，扣 1 步）：discardMode 決定多常丟（見 DISCARD_MODES）。
   // 丟掉的道具本身也有價值（之後可能合成），所以每丟 1 個扣這麼多分；不能再合成的 Lv4 不扣。
@@ -63,8 +68,9 @@ export const DEFAULT_PARAMS = {
 
 // 丟掉 1 個道具扣幾分（越小越常丟）。用模擬遊戲（使用者確認的額外步數、16 局）比較每天平均走幾步：
 // 往後看 4 步連續玩 30 天：不丟 9.6；1 → 11.4、0.7 → 15.2、0.5 → 22.2（天黑時盤上的 Lv3：3.9 → 4.6、3.7、0.7）
-// 往後看 6 步玩 10 天：不丟 13.6；1 → 16.3、0.7 → 16.3、0.5 → 21.1（每天丟 0.5、1.7、3.7 個；Lv3：6.0 → 4.7、2.2、1.3）
-export const DISCARD_MODES = { safe: 1, mid: 0.7, bold: 0.5 };
+// 往後看 6 步玩 10 天：不丟 13.6；1 → 16.3、0.7 → 16.3、0.5 → 21.1、0.3 → 37.8（每天丟 0.5、1.7、3.7、9.4 個；
+// Lv3：6.0 → 4.7、2.2、1.3、0.4）。0.3 有 35/160 天走到模擬的上限 80 步，實際可能更多
+export const DISCARD_MODES = { safe: 1, mid: 0.7, bold: 0.5, max: 0.3 };
 export const discardPenalty = (P) => (P.discardMode === 'off' ? null : DISCARD_MODES[P.discardMode] ?? DISCARD_MODES.mid);
 
 // 可以丟道具的格子：最左一直行、最右一直行、最下排
@@ -494,6 +500,74 @@ function bestValue(b, ctx, d, P, lv, st) {
   return best;
 }
 
+// 照一開始的路線：先照路線把剩下的步驟（forced，到掉新道具為止）走完，之後才自由搜尋。
+// 回傳的格式跟 bestValue 一樣
+function forcedValue(b, ctx, forced, d, P, lv, st) {
+  if (!forced.length || d <= 0 || (ctx.stepsLeft != null && ctx.stepsLeft <= 0)) return bestValue(b, ctx, d, P, lv, st);
+  const a = forced[0];
+  const r = applyAction(b, a, ctx, P, true);
+  const free = actionCost(a) === 0;
+  const f = free ? 1 : P.discount;
+  const sub = forcedValue(r.board, r.ctx, forced.slice(1), free ? d : d - 1, P, lv + 1, st);
+  return { v: r.gain + f * sub.v, s: r.steps + f * sub.s, plan: [{ a, r }, ...sub.plan] };
+}
+
+// 這一步之後會掉新道具嗎（合成、丟道具、點寶箱、補血、放守衛處都會空出格子）：之後的盤面就無法預知
+export const dropsNew = (x) => x.merges.length > 0 || x.action.type !== 'swap';
+
+// 建議 r（solve 的一個結果）照著走的話，之後每個可以預知的盤面和那時路線的下一步，給下一次 solve 的 ctx.follow 用。
+// 路線（r 的第一步 + r.plan）在第一次掉新道具之前，盤面完全可以預知：每個預知的盤面記下路線的下一步（next）、
+// 再之後到掉新道具為止的步驟（then）和這是路線的第幾步（lock.pos，第一步 = 0；lock.len = 掉新道具那一步）。
+// 第一步就會掉新道具：不用記（之後重新算）。往後看的步數內都沒掉新道具：只記下一步、不鎖（排名加 followBonus）。
+// id：這條路線的編號（app 自己給）
+export function routeOf(r, id = 0) {
+  if (!r || !r.after || !r.plan) return [];
+  const steps = [r, ...r.plan];
+  const ev = steps.findIndex(dropsNew);
+  if (ev === 0) return [];
+  if (ev < 0) return r.plan.length ? [{ id, board: Array.from(r.after).join(','), next: actionKey(r.plan[0].action) }] : [];
+  const out = [];
+  let board = r.after;
+  for (let i = 1; i <= ev; i++) {
+    if (!board) break;
+    out.push({
+      id, board: Array.from(board).join(','), next: actionKey(steps[i].action),
+      then: steps.slice(i + 1, ev + 1).map((x) => x.action), lock: { pos: i, len: ev },
+    });
+    board = steps[i].after;
+  }
+  return out;
+}
+
+// app 記住看過的路線（照著走的話預計的盤面，見 routeOf）：follow 是之前記的項目（新的在後面），
+// r 是現在顯示的建議、id 是給它的新編號。回傳 {follow, active：正在看的路線編號}。
+// r 本身就是照一開始的路線走的（lock）：路線已經記著了，不要用重新算的路線蓋掉，只丟掉已經走過的那幾步
+export const FOLLOW_MAX = 40;
+export function keepRoute(follow, r, id, max = FOLLOW_MAX) {
+  if (!r) return { follow, active: null };
+  if (r.lock) {
+    const L = r.lock;
+    return { follow: follow.filter((e) => !(e.id === L.id && e.lock && e.lock.pos < L.pos)), active: L.id };
+  }
+  const ents = routeOf(r, id);
+  if (!ents.length) return { follow, active: null };
+  // 同一條路線記過了（例如點了兩次同一個選擇、同一個盤面又算一次）：換成新的
+  const f0 = ents[0];
+  const same = new Set(follow.filter((e) => e.board === f0.board && e.next === f0.next).map((e) => e.id));
+  const out = follow.filter((e) => !same.has(e.id)).concat(ents);
+  while (out.length > max) {
+    const i = out.findIndex((e) => e.id !== id);
+    if (i < 0) break;
+    out.splice(i, 1);
+  }
+  return { follow: out, active: id };
+}
+
+// 給 solve 的 ctx.follow：正在看的路線排第一，其他的越新越前面
+export function followOrder(follow, active) {
+  return [...follow.filter((e) => e.id === active), ...follow.filter((e) => e.id !== active).reverse()];
+}
+
 // 兩個盤面一樣嗎：只比兩邊都看得清楚的格子（UNKNOWN 跳過），而且要有夠多格可以比
 const SAME_MIN_KNOWN = 24;
 export function sameBoard(a, b) {
@@ -519,6 +593,8 @@ export function mergeParts(lists) {
 
 // 分數一樣時照產生的順序排：一個或好幾個執行緒算，順序都一樣
 const byRank = (x, y) => (y.rank - x.rank) || (x.ord - y.ord);
+// 照一開始的路線（lock）的下一步排名加這麼多：一定排第一
+const LOCK_BONUS = 1e6;
 
 // 主入口：回傳所有第一步行動依總分排序的結果。
 // info（選填）會寫入 {depth: 實際看了幾步, ms}；onIter(results, depth) 每算完一層呼叫一次。
@@ -526,6 +602,18 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
   const P = { ...DEFAULT_PARAMS, ...paramsIn };
   const ctx = makeCtx(ctxIn);
   const b = Int8Array.from(board);
+  // ctxIn.follow：之前的建議照著走的話預計的盤面和路線的下一步（見 routeOf；排前面的優先）。
+  // 現在的盤面就是其中一個（使用者照著走了）時，路線的下一步排名加 followBonus；有 lock 的（還沒走到掉新道具）
+  // 一定排第一、之後也照原路線走（P.lockRoute = false 時只加 followBonus）
+  const fws = (ctxIn && ctxIn.follow ? [].concat(ctxIn.follow) : [])
+    .filter((fw) => fw && fw.next && fw.board)
+    .map((fw) => ({ fw, want: Int8Array.from(String(fw.board).split(','), Number) }))
+    .filter((x) => x.want.length === N * N && sameBoard(b, x.want));
+  if (P.lockRoute !== false && fws.length && fws[0].fw.lock) {
+    // 照著路線走，盤面完全可以預知：這次看不清楚的格子（手指按著、動畫還在跑）用預計的補上
+    const w = fws[0].want;
+    for (let i = 0; i < N * N; i++) if (b[i] === UNKNOWN && w[i] >= 0) b[i] = w[i];
+  }
   ctx.fresh0 = countCode(b, UNKNOWN); // 一開始就看不清楚的格子：不算新道具（見 potential）
   const t0 = now();
   const budget = Math.max(50, Number(P.timeMs) || 0);
@@ -546,18 +634,20 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     k.undo = seen.length > 0 && k.a.type === 'swap' && !k.r.merges.length && seen.some((r) => sameBoard(k.r.board, r));
   }
   const pen = Number(P.undoPenalty) || 0;
-  // ctxIn.follow = {board, next}（或好幾個）：之前的建議走完（沒合成）預計的盤面和路線的下一步。
-  // 現在的盤面就是那個盤面（使用者照著走了）時，路線的下一步排名加 followBonus：別的路線要明顯比較好才換
-  const fws = ctxIn && ctxIn.follow ? [].concat(ctxIn.follow) : [];
-  for (const fw of fws) {
-    if (!fw || !fw.next || !fw.board) continue;
-    const want = Int8Array.from(String(fw.board).split(','), Number);
-    if (want.length !== N * N || !sameBoard(b, want)) continue;
-    for (const k of roots) if (actionKey(k.a) === fw.next) k.follow = true;
+  // 盤面一樣的預計盤面裡，第一個下一步還能走的（例如設定改成不丟道具，路線的丟道具就不能走了）
+  for (const { fw, want } of fws) {
+    if (!sameBoard(b, want)) continue;
+    const k = roots.find((x) => actionKey(x.a) === fw.next);
+    if (!k) continue;
+    k.follow = true;
+    if (fw.lock && P.lockRoute !== false) {
+      k.lock = { id: fw.id ?? 0, pos: fw.lock.pos, len: fw.lock.len };
+      k.forced = Array.isArray(fw.then) ? fw.then : [];
+    }
     break;
   }
   const keep = Number(P.followBonus) || 0;
-  const rank = (k) => k.score - (k.undo ? pen : 0) + (k.follow ? keep : 0);
+  const rank = (k) => k.score - (k.undo ? pen : 0) + (k.lock ? LOCK_BONUS : k.follow ? keep : 0);
   const byRoot = (x, y) => (rank(y) - rank(x)) || (x.ord - y.ord);
   // P.part = {i, n}：分給 n 個背景執行緒同時算時，這個執行緒負責第一步排名的第 i、i+n、i+2n… 個
   // （好的第一步平均分到每個執行緒），每個執行緒深入算的名額也分成 n 份
@@ -578,11 +668,12 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       merges: k.r.merges,
       freed: k.r.freed,
       follow: !!k.follow,
+      lock: k.lock || null, // 照一開始的路線：{id, pos: 這是路線的第幾步（第一步 = 0）, len: 掉新道具的是第幾步}
       after: k.r.board,
       score: k.score,
       steps: k.steps,      // 這樣走（照預計的路線）預計多賺幾步，越後面打越多折
       depth: k.depth,
-      plan: k.plan.map((p) => ({ action: p.a, gain: p.r.gain, extra: p.r.extra, opened: p.r.opened, chain: p.r.chain, merges: p.r.merges, freed: p.r.freed })),
+      plan: k.plan.map((p) => ({ action: p.a, gain: p.r.gain, extra: p.r.extra, opened: p.r.opened, chain: p.r.chain, merges: p.r.merges, freed: p.r.freed, after: p.r.board })),
       rank: rank(k),
       ord: k.ord,
     }))
@@ -604,13 +695,15 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     // （不是這個執行緒負責的也算：合併時同一個走法取看得最深的）
     if (D >= 3) for (const k of mine.slice(0, 5)) if (k.plan.length) inPlans.add(actionKey(k.plan[0].a));
     const top = new Set(mine.slice(0, nb));
-    const deep = D >= 3 ? roots.filter((k) => top.has(k) || (k.mine && (k.free || k.follow)) || inPlans.has(actionKey(k.a))) : mine;
+    const deep = D >= 3 ? roots.filter((k) => top.has(k) || (k.mine && (k.free || k.follow || k.lock)) || inPlans.has(actionKey(k.a))) : mine;
     const next = [];
     let changed = false;
     try {
       for (const k of deep) {
-        // 點寶箱不扣步數：之後還能走滿同樣多步，也不打折
-        const sub = bestValue(k.r.board, k.r.ctx, k.free ? D : D - 1, P, 1, st);
+        // 點寶箱不扣步數：之後還能走滿同樣多步，也不打折。照一開始的路線的：先照路線走到掉新道具
+        const sub = k.lock
+          ? forcedValue(k.r.board, k.r.ctx, k.forced, k.free ? D : D - 1, P, 1, st)
+          : bestValue(k.r.board, k.r.ctx, k.free ? D : D - 1, P, 1, st);
         const f = k.free ? 1 : P.discount;
         next.push([k, k.r.gain + f * sub.v, sub.plan, k.r.steps + f * sub.s]);
       }
