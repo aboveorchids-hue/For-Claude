@@ -13,14 +13,16 @@ import { VERSION, FILES } from './version.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
-const DATA_VER = 6;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數；v5：蛋、Lv2、Lv3 的步數確認了、可以丟道具；v6：照一開始的路線走到合成）
+const DATA_VER = 7;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數；v5：蛋、Lv2、Lv3 的步數確認了、可以丟道具；v6：照一開始的路線走到合成；v7：連鎖 2 次 0 步確認了）
 const MAX_SAMPLES_PER_TYPE = 60;
 const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest', 'cascadeBonus'];
 const MAX_DIGIT_SAMPLES = 12;          // 每個數字最多留幾筆字型樣本
-// 一開始就確認過的步數規則：Lv1 每多 1 個 +3（錄影實測）；蛋 1、Lv2 9、Lv3 27、連鎖 3 次 +1、寶箱 2／10／50／250（使用者說的）
-const DEFAULT_CONFIRMED = ['ex0', 'ex1', 'ex2', 'ex3', 'chain3', 'chest1', 'chest2', 'chest3', 'chest4'];
-// v5 才確認的規則（舊資料要補上）
+// 一開始就確認過的步數規則：Lv1 每多 1 個 +3（錄影實測）；蛋 1、Lv2 9、Lv3 27、連鎖 3 次 +1、寶箱 2／10／50／250（使用者說的）；
+// 連鎖 2 次 0（錄影兩次都是 0，使用者說設成確認過）
+const DEFAULT_CONFIRMED = ['ex0', 'ex1', 'ex2', 'ex3', 'chain2', 'chain3', 'chest1', 'chest2', 'chest3', 'chest4'];
+// v5、v7 才確認的規則（舊資料要補上）
 const CONFIRMED_V5 = ['ex0', 'ex2', 'ex3'];
+const CONFIRMED_V7 = ['chain2'];
 const BOARD_MARGIN = 20; // 棋盤圖左邊、上面留給座標文字的寬度（CSS px）
 
 const DEFAULT_SETTINGS = {
@@ -52,7 +54,7 @@ const SETTING_DEFS = [
   { key: 'ex1', label: '合成 Lv1 每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1, desc: '錄影實測是 3（4 個葉芽 +3、5 個火團 +6）' },
   { key: 'ex2', label: '合成 Lv2 每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1, desc: '你確認過是 9' },
   { key: 'ex3', label: '合成 Lv3 每多 1 個給的步數', min: 0, max: STEP_MAX, step: 1, desc: '你確認過是 27' },
-  { key: 'chain2', label: '連鎖 2 次給的步數', min: 0, max: STEP_MAX, step: 1, desc: '一次行動一共合成了幾組就算連鎖幾次：自己交換合成那組算第 1 次，同時合成兩組算 2 次，之後掉落又合成的每組再 +1。1 次不給' },
+  { key: 'chain2', label: '連鎖 2 次給的步數', min: 0, max: STEP_MAX, step: 1, desc: '一次行動一共合成了幾組就算連鎖幾次：自己交換合成那組算第 1 次，同時合成兩組算 2 次，之後掉落又合成的每組再 +1。1 次不給；2 次你確認過也不給（錄影裡兩次都是 0）' },
   { key: 'chain3', label: '連鎖 3 次給的步數', min: 0, max: STEP_MAX, step: 1, desc: '你確認過是 +1' },
   { key: 'chain4', label: '連鎖 4 次給的步數', min: 0, max: STEP_MAX, step: 1 },
   { key: 'chain5', label: '連鎖 5 次給的步數', min: 0, max: STEP_MAX, step: 1 },
@@ -161,6 +163,7 @@ function load() {
       S.migrated.push('照著建議走時，會一直照一開始的路線走到合成（或丟道具、點寶箱），掉了新道具才重新算（設定裡可以關）'
         + (ver === 5 ? '；丟道具多了「最積極」' : ''));
     }
+    if (d.settings && ver < 7) migrateChainV7(stored);
   } catch (e) {
     console.warn('讀取儲存資料失敗', e);
   }
@@ -195,21 +198,39 @@ function migrateRulesV3(ver, hadLog) {
   S.migrated.push(msg);
 }
 
-// v4 → v5：你確認了蛋、Lv2、Lv3 每多 1 個給的步數（1、9、27；以前的預設 2、4、5 是猜的），
-// 還沒在這頁確認過的改成確認的數字；這頁問過你、你確認了別的數字的保留。也告訴你可以丟道具了
-function migrateStepsV5(stored) {
-  const set = [], kept = [];
-  for (const k of CONFIRMED_V5) {
+// 舊資料補上新確認的規則：還沒在這頁確認過的改成確認的數字並標成確認；
+// 這頁問過你、你確認了別的數字的保留。回傳 {set: 改了的, kept: 保留的, added: 新標成確認的}
+function confirmDefaults(keys, stored) {
+  const set = [], kept = [], added = [];
+  for (const k of keys) {
     const v = DEFAULT_PARAMS[k];
     if (stored.includes(k) && S.settings[k] !== v) { kept.push(`${STEP_LABELS[k]} ${S.settings[k]} 步`); continue; }
     if (S.settings[k] !== v) set.push(`${STEP_LABELS[k]} ${S.settings[k]} → ${v} 步`);
+    if (!stored.includes(k)) added.push(k);
     S.settings[k] = v;
     S.confirmed.add(k);
   }
+  return { set, kept, added };
+}
+
+// v4 → v5：你確認了蛋、Lv2、Lv3 每多 1 個給的步數（1、9、27；以前的預設 2、4、5 是猜的），
+// 還沒在這頁確認過的改成確認的數字；這頁問過你、你確認了別的數字的保留。也告訴你可以丟道具了
+function migrateStepsV5(stored) {
+  const { set, kept } = confirmDefaults(CONFIRMED_V5, stored);
   let msg = '';
   if (set.length) msg += `額外步數照你確認的改了：${set.join('、')}`;
   if (kept.length) msg += `${msg ? '；' : ''}你在這頁確認過的 ${kept.join('、')} 沒改（跟你說的不一樣的話請到設定改）`;
   S.migrated.push(`${msg ? msg + '；' : ''}新增丟道具的建議（設定裡選保守、中間、積極、最積極，Lv4 每種留幾隻）`);
+}
+
+// v6 → v7：你確認了連鎖 2 次不給步數（錄影兩次都是 0）。還沒在這頁確認過的改成 0 並標成確認，之後不再問；
+// 這頁問過你、你確認了別的數字的保留。本來就確認過是 0 的不用說
+function migrateChainV7(stored) {
+  const { set, kept, added } = confirmDefaults(CONFIRMED_V7, stored);
+  if (kept.length) S.migrated.push(`你在這頁確認過的 ${kept.join('、')} 沒改（錄影裡看到的是 0 步，不一樣的話請到設定改）`);
+  else if (set.length || added.length) {
+    S.migrated.push(`連鎖 2 次不給步數改成確認過了（錄影裡兩次都是 0），之後遇到不會再問${set.length ? `（${set.join('、')}）` : ''}`);
+  }
 }
 
 function serialize() {
