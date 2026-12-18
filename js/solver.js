@@ -8,7 +8,8 @@
 //   步數歸零就天黑，所以要在用掉最後一步之前點開。
 // - 同一橫排或直行 3 個以上相同道具會合成 1 個高一級的道具，
 //   落在交換過去的那一格；其餘格子空出，上方道具往下掉，最上面補新道具（無法預知）。
-//   掉下來湊成的（連鎖、丟道具後）：橫的落在最左邊那格，直的落在最上面、再往下掉到最下面（使用者說的）。
+//   掉下來湊成的（連鎖、丟道具後）：橫的落在最左邊那格，直的落在最上面、再往下掉到最下面（使用者說的）；
+//   L 形、T 形落在橫的跟直的交叉那格，下面空出來的話一樣往下掉（使用者的錄影）。
 // - 額外步數：(合成數量 − 3) × 每多 1 個的步數，依被合成的道具等級而定（蛋 = Lv0）。
 //   使用者確認：Lv0 1、Lv1 3、Lv2 9、Lv3 27；錄影實測：4 個葉芽(Lv1) +3、5 個火團(Lv1) +6。
 //   金元寶合成寶箱本身不給步數，要點開才給。
@@ -148,23 +149,31 @@ export function findGroups(b) {
   return [...map.values()];
 }
 
-// 掉落湊成的合成（連鎖、丟道具或點寶箱後掉下來湊成的，不是自己交換那格）結果放哪一格（使用者說的）：
-// 橫的一排放最左邊那格；直的一排放最上面那格，下面空出來後往下掉到最下面（跟直接放最下面一樣）。
-// L/T 形還不知道（等使用者的錄影）：暫時取最下面一排、靠中間的那格
+// 掉落湊成的合成（連鎖、丟道具或點寶箱後掉下來湊成的，不是自己交換那格）結果放哪一格：
+// - 橫的一排放最左邊那格；直的一排放最上面那格（使用者說的）。
+// - L 形、T 形（橫的跟直的連在一起）放在交叉那格（使用者的錄影：A3–A6 + A4–C4 的橘蛋 → 火團在 A4；
+//   F2–F4 + D3–F3 的水滴 → 水殼在 F3）。交叉不只一格時（很少見）取最上面、再來最左邊的那格。
+// 放好後跟其他格子一起往下掉：直的那排都空出來了，所以結果會掉到那排最下面
+// （錄影裡 A4 的火團掉到 A6、F3 的水殼掉到 F4）。
 function pickAnchor(g) {
-  let r0 = -1, c0 = -1, row = true, col = true;
-  for (const i of g) {
+  const s = new Set(g);
+  // i 所在的橫排（dc = 1）或直行（dr = 1）上連續幾格屬於這組
+  const run = (i, dr, dc) => {
     const r = Math.floor(i / N), c = i % N;
-    if (r0 < 0) { r0 = r; c0 = c; }
-    if (r !== r0) row = false;
-    if (c !== c0) col = false;
-  }
-  if (row) return Math.min(...g);
-  if (col) return Math.max(...g);
-  let maxR = -1;
-  for (const i of g) maxR = Math.max(maxR, Math.floor(i / N));
-  const bottom = g.filter((i) => Math.floor(i / N) === maxR).sort((a, b) => a - b);
-  return bottom[Math.floor((bottom.length - 1) / 2)];
+    let n = 1;
+    for (const d of [1, -1]) {
+      for (let k = 1; ; k++) {
+        const rr = r + d * dr * k, cc = c + d * dc * k;
+        if (rr < 0 || rr >= N || cc < 0 || cc >= N || !s.has(rr * N + cc)) break;
+        n++;
+      }
+    }
+    return n;
+  };
+  let cross = -1;
+  for (const i of g) if ((cross < 0 || i < cross) && run(i, 0, 1) >= 3 && run(i, 1, 0) >= 3) cross = i;
+  // 沒有交叉 = 只有一排：最小的格子就是橫的最左邊、直的最上面
+  return cross >= 0 ? cross : Math.min(...g);
 }
 
 export function gravity(b) {

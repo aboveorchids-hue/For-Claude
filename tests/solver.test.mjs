@@ -5,8 +5,8 @@ import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS } from '../js/
 import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, cellName } from '../js/types.js';
 
 const T = {
-  橘蛋: code(FIRE, 0), 火團: code(FIRE, 1), 小火龍: code(FIRE, 2),
-  水滴: code(WATER, 0), 水殼: code(WATER, 1), 水龜: code(WATER, 2),
+  橘蛋: code(FIRE, 0), 火團: code(FIRE, 1), 小火龍: code(FIRE, 2), 飛火龍: code(FIRE, 3),
+  水滴: code(WATER, 0), 水殼: code(WATER, 1), 水龜: code(WATER, 2), 大水龜: code(WATER, 3),
   綠蛋: code(GRASS, 0), 葉芽: code(GRASS, 1), 葉苞: code(GRASS, 2),
   治療蛋: code(PINK, 0), 粉靈: code(PINK, 1), 雪靈狐: code(PINK, 2),
   金元寶: code(GOLD, 0), 寶箱: code(GOLD, 1), 寶箱2: code(GOLD, 2), 寶箱3: code(GOLD, 3), 寶箱4: code(GOLD, 4),
@@ -696,6 +696,7 @@ test('掉下來湊成的合成：橫的放最左邊那格，直的放最上面�
   for (const x of ['A1', 'A2', 'A3', 'A4']) v[at(x)] = T.治療蛋;
   const rv = resolve(v, null, DEFAULT_PARAMS);
   assert.equal(rv.merges[0].n, 4);
+  assert.equal(cellName(rv.merges[0].anchor), 'A1');
   assert.deepEqual([1, 2, 3, 4].map((k) => rv.board[at('A' + k)]), [UNKNOWN, UNKNOWN, UNKNOWN, T.粉靈]);
   // 自己交換合成的還是落在交換過去的那一格
   const s = Int8Array.from(boardDiag);
@@ -703,6 +704,57 @@ test('掉下來湊成的合成：橫的放最左邊那格，直的放最上面�
   s[at('D5')] = T.水殼;
   const sw = applyAction(s, { type: 'swap', a: at('D4'), b: at('D5') }, hp5, DEFAULT_PARAMS);
   assert.equal(cellName(sw.merges[0].anchor), 'D4');
+});
+
+// 使用者 12/18 的兩段錄影：丟掉一個道具後，掉下來湊成 L/T 形（盤面照錄影抄的）
+const boardLT1 = parse([
+  '水殼 金元寶 水滴 金元寶 綠蛋 橘蛋',
+  '橘蛋 水龜 粉靈 綠蛋 橘蛋 綠蛋',
+  '橘蛋 雪靈狐 治療蛋 水滴 金元寶 治療蛋',
+  '水龜 橘蛋 橘蛋 小火龍 水殼 雪靈狐',
+  '橘蛋 雪靈狐 水滴 治療蛋 水滴 大水龜',
+  '橘蛋 飛火龍 綠蛋 雪靈狐 葉苞 雪靈狐',
+]);
+const boardLT2 = parse([
+  '水滴 金元寶 金元寶 綠蛋 橘蛋 水滴',
+  '橘蛋 金元寶 綠蛋 橘蛋 綠蛋 水滴',
+  '治療蛋 水龜 粉靈 水滴 水滴 治療蛋',
+  '綠蛋 雪靈狐 治療蛋 金元寶 水殼 水滴',
+  '水殼 雪靈狐 治療蛋 小火龍 大水龜 雪靈狐',
+  '火團 飛火龍 綠蛋 雪靈狐 葉苞 雪靈狐',
+]);
+
+test('掉下來湊成 L/T 形：合成結果放在橫的跟直的交叉那格，空出來的話再往下掉（使用者的錄影）', () => {
+  const col = (b, c) => [1, 2, 3, 4, 5, 6].map((k) => b[at(c + k)]);
+  // 錄影一：丟掉 A4 的水龜 → A3–A6 四個橘蛋 + A4–C4 三個橘蛋；火團放在交叉的 A4，A5、A6 空了，掉到 A6。
+  // 6 個蛋 +3 步、丟掉扣 1 步：195 → 197（錄影上的數字）
+  const r1 = applyAction(boardLT1, { type: 'discard', a: at('A4') }, { ...hp5, stepsLeft: 195 }, DEFAULT_PARAMS);
+  assert.equal(r1.merges.length, 1);
+  assert.equal(r1.merges[0].n, 6);
+  assert.equal(cellName(r1.merges[0].anchor), 'A4');
+  assert.deepEqual(col(r1.board, 'A'), [UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, T.水殼, T.火團]);
+  assert.deepEqual(col(r1.board, 'B').slice(1), [T.金元寶, T.水龜, T.雪靈狐, T.雪靈狐, T.飛火龍]);
+  assert.deepEqual(col(r1.board, 'C').slice(1), [T.水滴, T.粉靈, T.治療蛋, T.水滴, T.綠蛋]);
+  assert.equal(r1.extra, 3);
+  assert.equal(r1.ctx.stepsLeft, 197);
+  // 錄影二：丟掉 F3 的治療蛋 → F2–F4 三個水滴 + D3–F3 三個水滴；水殼放在交叉的 F3（不是最左邊的 D3），
+  // F4 空了，掉到 F4。5 個水滴 +2 步
+  const r2 = applyAction(boardLT2, { type: 'discard', a: at('F3') }, { ...hp5, stepsLeft: 20 }, DEFAULT_PARAMS);
+  assert.equal(r2.merges.length, 1);
+  assert.equal(r2.merges[0].n, 5);
+  assert.equal(cellName(r2.merges[0].anchor), 'F3');
+  assert.deepEqual(col(r2.board, 'F').slice(2), [UNKNOWN, T.水殼, T.雪靈狐, T.雪靈狐]);
+  assert.deepEqual(col(r2.board, 'D').slice(1), [T.綠蛋, T.橘蛋, T.金元寶, T.小火龍, T.雪靈狐]);
+  assert.equal(r2.extra, 2);
+  // 同一條規則用在 └ 形（A1–A3 直的 + A3–C3 橫的）：粉靈放交叉的 A3、下面有東西不會掉
+  // （舊的猜法「最下排中間」會放到 B3）
+  const l = Int8Array.from(boardDiag);
+  for (const x of ['A1', 'A2', 'A3', 'B3', 'C3']) l[at(x)] = T.治療蛋;
+  const rl = resolve(l, null, DEFAULT_PARAMS);
+  assert.equal(rl.merges.length, 1);
+  assert.equal(cellName(rl.merges[0].anchor), 'A3');
+  assert.deepEqual(col(rl.board, 'A').slice(2), [T.粉靈, T.綠蛋, T.金元寶, T.葉芽]);
+  assert.equal(rl.board[at('B3')], T.橘蛋);
 });
 
 test('丟道具：丟掉後上面掉下來湊成 3 個也會合成', () => {
