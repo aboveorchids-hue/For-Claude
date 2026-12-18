@@ -67,6 +67,16 @@ export const DEFAULT_PARAMS = {
   discardMode: 'mid',
   // 火、水、草、心 Lv4 每種至少留幾隻（後期關卡會用到）：多出來的才建議丟
   keepL4_0: 0, keepL4_1: 0, keepL4_2: 0, keepL4_3: 0,
+  // 現在想做哪一種 Lv4（使用者一次選一種：0 火、1 水、2 草、3 心；null = 沒有，只看步數）。
+  // 那一系的 Lv0–3 不丟，盤面上的每一隻都算「做 Lv4 的材料」的分數（見 goalLevelValue）：
+  // 3 隻合成高一級分數會變多，所以會主動往上合；同等級的靠得越近也加分（goalNear），散開的才會湊到一起
+  goal: null,
+  // 做出 1 隻想要的 Lv4 算幾分（1 步 = 1 分）。模擬（往後看 4 步、丟道具中間、16 局）做出心 Lv4 平均要幾天、每天走幾步：
+  // 只是不丟 17.6 天 11.1 步；10 → 14.8 天 11.6 步、30 → 14.2 天 11.6 步、100 → 15.7 天 9.6 步、300 → 17.7 天 8.2 步
+  // （太大的話為了往上合少賺步數，每天走得少、掉下來的新道具也少，材料反而來得慢）
+  goalValue: 30,
+  goalQ: 0.7,          // 每低一級，3 隻的分數是高一級的幾成（< 1 才會想往上合）
+  goalNear: 0.1,       // 同等級兩隻靠近的分數（× 那個等級的分數，相鄰 1 倍、距離 d 是 1/d 倍）
 };
 
 // 丟掉 1 個道具扣幾分（越小越常丟）。用模擬遊戲（使用者確認的額外步數、16 局）比較每天平均走幾步：
@@ -82,6 +92,64 @@ for (let i = 0; i < N * N; i++) if (i % N === 0 || i % N === N - 1 || i >= N * (
 
 // 不能再合成的靈獸（Lv4，寶箱除外）
 export const isDeadSpirit = (c) => c >= 0 && c < 25 && levelOf(c) === MAX_LEVEL && lineageOf(c) !== GOLD;
+
+// 現在想做的 Lv4 是哪一系（0–3），沒有的話 −1（設定頁存的是字串 '0'–'3'，'off' = 沒有）
+export function goalLineage(P) {
+  const g = P ? P.goal : null;
+  if (g == null || g === '' || typeof g === 'boolean') return -1;
+  const n = Number(g);
+  return Number.isInteger(n) && n >= 0 && n < GOLD ? n : -1;
+}
+
+// 想做的那一系 Lv L 的道具算幾分：goalValue × (goalQ / 3)^(4 − L)。
+// 例：30、0.7 → Lv0 0.09、Lv1 0.38、Lv2 1.63、Lv3 7、Lv4 30；3 隻 Lv3 合成 Lv4 +9 分、3 隻 Lv2 合成 Lv3 +2.1 分
+export function goalLevelValue(L, P) {
+  const q = Math.min(1, Math.max(0, Number(P.goalQ) || 0));
+  return (Number(P.goalValue) || 0) * Math.pow(q / 3, MAX_LEVEL - L);
+}
+
+// 想做的那一系還能往上合的（Lv0–3）
+const isGoalPiece = (c, gl) => gl >= 0 && lineageOf(c) === gl && levelOf(c) < MAX_LEVEL;
+
+// 這次行動讓「做 Lv4 的材料」的分數改變多少：合成 +（高一級的分數 − 用掉的），用掉（丟掉、補血、放守衛處）−
+function goalDelta(merges, used, P) {
+  const gl = goalLineage(P);
+  if (gl < 0) return 0;
+  let v = 0;
+  if (isGoalPiece(used, gl)) v -= goalLevelValue(levelOf(used), P);
+  for (const m of merges) {
+    if (lineageOf(m.code) === gl) v += goalLevelValue(levelOf(m.result), P) - m.n * goalLevelValue(levelOf(m.code), P);
+  }
+  return v;
+}
+
+// 想做的那一系同等級的兩隻靠得越近越好（之後才湊得成 3 隻一排）：每一對加 goalNear × 那個等級的分數 ÷ 距離
+// （距離 = 橫的格數 + 直的格數，相鄰 = 1）。搜尋時每個盤面都要算，所以用先配好的陣列
+const NEAR_POS = new Int8Array(MAX_LEVEL * N * N), NEAR_CNT = new Int8Array(MAX_LEVEL);
+function goalNearValue(b, P) {
+  const gl = goalLineage(P), w = Number(P.goalNear) || 0;
+  if (gl < 0 || w <= 0) return 0;
+  const base = gl * 5;
+  NEAR_CNT.fill(0);
+  for (let i = 0; i < N * N; i++) {
+    const L = b[i] - base;
+    if (L >= 0 && L < MAX_LEVEL) NEAR_POS[L * N * N + NEAR_CNT[L]++] = i;
+  }
+  let p = 0;
+  for (let L = 0; L < MAX_LEVEL; L++) {
+    const n = NEAR_CNT[L];
+    if (n < 2) continue;
+    const wl = w * goalLevelValue(L, P), o = L * N * N;
+    for (let x = 0; x < n; x++) {
+      const i = NEAR_POS[o + x], rx = Math.floor(i / N), cx = i % N;
+      for (let y = x + 1; y < n; y++) {
+        const j = NEAR_POS[o + y];
+        p += wl / (Math.abs(rx - Math.floor(j / N)) + Math.abs(cx - (j % N)));
+      }
+    }
+  }
+  return p;
+}
 
 // 往哪邊丟：最左一直行往左、最右一直行往右、最下排往下（角落兩邊都可以）
 export function discardSides(i) {
@@ -304,13 +372,15 @@ export function listActions(b, ctx, P, withChests = false) {
   if (!ctx.guardL && b[0] === P.foxCode) acts.push({ type: 'guard', a: 0, side: 'L' });
   if (!ctx.guardR && b[N - 1] === P.foxCode) acts.push({ type: 'guard', a: N - 1, side: 'R' });
   if (withChests) for (let i = 0; i < N * N; i++) if (isChest(b[i])) acts.push({ type: 'chest', a: i });
-  // 丟道具：寶箱不丟（點開不扣步數還給步數）；看不清楚、其他的不丟；Lv4 每種留夠 keepL4_* 隻，多的才丟。
-  // P.discardAny：認上一步用，什麼都算（使用者可能自己丟了留著的 Lv4）
+  // 丟道具：寶箱不丟（點開不扣步數還給步數）；看不清楚、其他的不丟；Lv4 每種留夠 keepL4_* 隻，多的才丟；
+  // 現在想做的那一系（P.goal）Lv0–3 不丟。P.discardAny：認上一步用，什麼都算（使用者可能自己丟了留著的 Lv4）
   if (P.discardAny || discardPenalty(P) != null) {
     let l4 = null;
+    const gl = goalLineage(P);
     for (const i of DISCARD_CELLS) {
       const v = b[i];
       if (v < 0 || v === OTHER || isChest(v)) continue;
+      if (isGoalPiece(v, gl) && !P.discardAny) continue;
       if (isDeadSpirit(v) && !P.discardAny) {
         if (!l4) { l4 = [0, 0, 0, 0]; for (let k = 0; k < N * N; k++) if (isDeadSpirit(b[k])) l4[lineageOf(b[k])]++; }
         if (l4[lineageOf(v)] <= (Number(P['keepL4_' + lineageOf(v)]) || 0)) continue;
@@ -358,6 +428,8 @@ export function applyAction(b, act, ctx, P, stable = false) {
   let swapped = null;
   let opened = 0;     // 點開的寶箱給的步數
   let openedCode = null;
+  let used = UNKNOWN; // 補血、放守衛處、丟掉用掉的道具（想做 Lv4 的那一系的話扣分，見 goalDelta）
+  if (act.type !== 'swap' && act.type !== 'chest') used = b[act.a];
   if (act.type === 'swap') {
     const t = nb[act.a]; nb[act.a] = nb[act.b]; nb[act.b] = t;
     swapped = [act.a, act.b];
@@ -390,6 +462,8 @@ export function applyAction(b, act, ctx, P, stable = false) {
   const heartsBefore = countCode(nb, HEAL_EGG);
   const res = resolve(nb, swapped, P);
   for (const m of res.merges) gain += mergeValue(m.result, P);
+  // 想做的 Lv4：材料的分數變化（不算進顯示的步數）
+  gain += goalDelta(res.merges, used, P);
   const extra = res.extra + opened;
   // 寶箱：做出來時先記 9 成價值，點開時拿到步數、扣回那 9 成
   const hold = chestHoldDelta(res.merges, openedCode, P);
@@ -445,6 +519,7 @@ export function potential(b, ctx, P) {
   if (ctx.hp < ctx.maxHp) {
     for (let c = 0; c < N; c++) if (b[c] === HEAL_EGG) { p += P.wHeal * 0.2; break; }
   }
+  if (P.goal != null) p += goalNearValue(b, P);
   return p;
 }
 
@@ -622,6 +697,8 @@ const LOCK_BONUS = 1e6;
 // info（選填）會寫入 {depth: 實際看了幾步, ms}；onIter(results, depth) 每算完一層呼叫一次。
 export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
   const P = { ...DEFAULT_PARAMS, ...paramsIn };
+  const gl = goalLineage(P);
+  P.goal = gl >= 0 ? gl : null; // 搜尋時每個盤面都看 P.goal，先換成數字或 null
   const ctx = makeCtx(ctxIn);
   const b = Int8Array.from(board);
   // ctxIn.follow：之前的建議照著走的話預計的盤面和路線的下一步（見 routeOf；排前面的優先）。

@@ -1,6 +1,6 @@
 // 用錄影裡實際出現過的盤面驗證規則與搜尋。執行：node tests/solver.test.mjs
 import assert from 'node:assert/strict';
-import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, sameBoard, potential, actionKey, listActions, discardSides, routeOf, keepRoute, followOrder, DISCARD_MODES, DEFAULT_PARAMS } from '../js/solver.js';
+import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, sameBoard, potential, actionKey, listActions, discardSides, routeOf, keepRoute, followOrder, goalLineage, goalLevelValue, DISCARD_MODES, DEFAULT_PARAMS } from '../js/solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS } from '../js/learn.js';
 import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, cellName } from '../js/types.js';
 
@@ -8,7 +8,7 @@ const T = {
   橘蛋: code(FIRE, 0), 火團: code(FIRE, 1), 小火龍: code(FIRE, 2), 飛火龍: code(FIRE, 3),
   水滴: code(WATER, 0), 水殼: code(WATER, 1), 水龜: code(WATER, 2), 大水龜: code(WATER, 3),
   綠蛋: code(GRASS, 0), 葉芽: code(GRASS, 1), 葉苞: code(GRASS, 2),
-  治療蛋: code(PINK, 0), 粉靈: code(PINK, 1), 雪靈狐: code(PINK, 2),
+  治療蛋: code(PINK, 0), 粉靈: code(PINK, 1), 雪靈狐: code(PINK, 2), 心3: code(PINK, 3),
   金元寶: code(GOLD, 0), 寶箱: code(GOLD, 1), 寶箱2: code(GOLD, 2), 寶箱3: code(GOLD, 3), 寶箱4: code(GOLD, 4),
 };
 const parse = (rows) => Int8Array.from(rows.flatMap((r) => r.split(/\s+/).map((n) => {
@@ -820,6 +820,108 @@ test('額外步數預設照使用者確認的：Lv0 1、Lv1 3、Lv2 9、Lv3 27',
   assert.deepEqual(['ex0', 'ex1', 'ex2', 'ex3'].map((k) => DEFAULT_PARAMS[k]), [1, 3, 9, 27]);
   assert.equal(predictExtra(feat({ ex0: 2 }), DEFAULT_PARAMS), 2);
   assert.equal(predictExtra(feat({ ex3: 1 }), DEFAULT_PARAMS), 27);
+});
+
+// ---------- 現在想做的 Lv4（P.goal） ----------
+const G = (o = {}) => ({ ...DEFAULT_PARAMS, ...o });
+
+test('想做的 Lv4：設定存的字串、數字都認得；金系、不做、看不懂的當作沒有', () => {
+  assert.deepEqual([null, undefined, '', 'off', false, -1, 4, '4', 5, '1.5'].map((g) => goalLineage({ goal: g })), Array(10).fill(-1));
+  assert.deepEqual([0, 1, 2, 3, '0', '3'].map((g) => goalLineage({ goal: g })), [0, 1, 2, 3, 0, 3]);
+});
+
+test('想做的 Lv4：材料的分數一級比一級高，3 隻合成高一級會加分（預設 30、0.7）', () => {
+  const v = [0, 1, 2, 3, 4].map((L) => goalLevelValue(L, DEFAULT_PARAMS));
+  assert.deepEqual(v.map((x) => +x.toFixed(2)), [0.09, 0.38, 1.63, 7, 30]);
+  for (let L = 0; L < 4; L++) assert.ok(v[L + 1] > 3 * v[L], `Lv${L} 3 隻合成 Lv${L + 1} 要加分`);
+  assert.equal(+(v[4] - 3 * v[3]).toFixed(6), 9, '3 隻 Lv3 合成 Lv4 +9 分');
+  assert.equal(+goalLevelValue(4, { goalValue: 100, goalQ: 0.7 }).toFixed(6), 100);
+});
+
+test('想做的 Lv4：那一系的 Lv0–3 不建議丟（Lv4 照每種留幾隻），別系照丟；認上一步還是認得出來', () => {
+  // boardDiag 能丟的格子裡，心系的是 A1 治療蛋、F4 粉靈、D6 粉靈
+  const all = discards(boardDiag);
+  assert.ok(['A1', 'F4', 'D6'].every((c) => all.includes(c)));
+  const pink = discards(boardDiag, G({ goal: PINK, discardMode: 'max' }));
+  assert.deepEqual(pink, all.filter((c) => !['A1', 'F4', 'D6'].includes(c)));
+  assert.deepEqual(discards(boardDiag, G({ goal: FIRE })), all.filter((c) => !['A3', 'F3', 'C6', 'F6'].includes(c)), '想做火：橘蛋、火團不丟');
+  const b = Int8Array.from(boardDiag); b[at('A6')] = L4.心;
+  assert.ok(discards(b, G({ goal: PINK })).includes('A6'), '已經有的心 Lv4 照「每種留幾隻」');
+  assert.ok(!discards(b, G({ goal: PINK, keepL4_3: 1 })).includes('A6'));
+  const r = applyAction(boardDiag, { type: 'discard', a: at('D6') }, hp5, DEFAULT_PARAMS);
+  const d = detectMove(boardDiag, fillUnknown(r.board), hp5, G({ goal: PINK }));
+  assert.equal(d.kind, 'move');
+  assert.equal(fmt(d.steps[0].action), 'discard D6');
+});
+
+// boardDiag 加兩個選擇（在不同的直行，互不影響）：E4↔F4 湊直的 4 個水滴（+1 步）；C2↔C3 湊 3 隻雪靈狐合成心 Lv3（不給步數）
+const boardGoal = (() => {
+  const b = Int8Array.from(boardDiag);
+  for (const c of ['F2', 'F3', 'E4']) b[at(c)] = T.水滴;
+  b[at('F4')] = T.葉苞;
+  for (const c of ['A3', 'B3', 'C2']) b[at(c)] = T.雪靈狐;
+  return b;
+})();
+const pinkMerge = { type: 'swap', a: at('C2'), b: at('C3') };
+
+test('想做的 Lv4：合成那一系加分（不算進顯示的步數），丟掉、補血、放守衛處用掉那一系扣分', () => {
+  const none = applyAction(boardGoal, pinkMerge, hp5, DEFAULT_PARAMS);
+  assert.equal(none.merges.length, 1);
+  assert.equal(none.merges[0].result, T.心3);
+  const pink = applyAction(boardGoal, pinkMerge, hp5, G({ goal: PINK }));
+  const want = goalLevelValue(3, DEFAULT_PARAMS) - 3 * goalLevelValue(2, DEFAULT_PARAMS);
+  assert.ok(Math.abs(pink.gain - none.gain - want) < 1e-9, `${pink.gain - none.gain} vs ${want}`);
+  assert.equal(pink.steps, none.steps, '顯示的步數一樣');
+  assert.equal(applyAction(boardGoal, pinkMerge, hp5, G({ goal: FIRE })).gain, none.gain, '想做火：心系合成不加分');
+  // 3 隻心 Lv3 合成心 Lv4
+  const P0 = DEFAULT_PARAMS;
+  const b = Int8Array.from(boardGoal);
+  for (const c of ['A3', 'B3', 'C2']) b[at(c)] = T.心3;
+  const l4 = applyAction(b, pinkMerge, hp5, G({ goal: PINK }));
+  const l4n = applyAction(b, pinkMerge, hp5, DEFAULT_PARAMS);
+  assert.equal(l4.merges[0].result, L4.心);
+  assert.ok(Math.abs(l4.gain - l4n.gain - (goalLevelValue(4, P0) - 3 * goalLevelValue(3, P0))) < 1e-9);
+  assert.ok(Math.abs(l4.gain - l4n.gain - 9) < 1e-9, '預設 3 隻 Lv3 合成 Lv4 +9 分');
+  // 用掉：丟掉（認上一步才會有）、補血（治療蛋）、放守衛處（雪靈狐）
+  const P = G({ goal: PINK, discardAny: true });
+  const lost = (act, ctx = hp5) => applyAction(boardGoal, act, ctx, DEFAULT_PARAMS).gain - applyAction(boardGoal, act, ctx, P).gain;
+  assert.ok(Math.abs(lost({ type: 'discard', a: at('A1') }) - goalLevelValue(0, P)) < 1e-9);
+  assert.ok(Math.abs(lost({ type: 'heal', a: at('A1') }, { hp: 3, maxHp: 5 }) - goalLevelValue(0, P)) < 1e-9);
+  const bf = Int8Array.from(boardGoal); bf[at('F1')] = T.雪靈狐;
+  const g0 = applyAction(bf, { type: 'guard', a: at('F1'), side: 'R' }, hp5, DEFAULT_PARAMS).gain;
+  const g1 = applyAction(bf, { type: 'guard', a: at('F1'), side: 'R' }, hp5, G({ goal: PINK })).gain;
+  assert.ok(Math.abs(g0 - g1 - goalLevelValue(2, P)) < 1e-9);
+});
+
+test('想做的 Lv4：同等級的那一系靠得越近，盤面潛力越高；沒有想做的不變', () => {
+  const near = Int8Array.from(boardDiag), far = Int8Array.from(boardDiag);
+  near[at('B2')] = T.雪靈狐; near[at('C2')] = T.雪靈狐;
+  far[at('B2')] = T.雪靈狐; far[at('E4')] = T.雪靈狐;   // 距離 2 + 3 = 5（換掉的都不是心系）
+  const P = G({ goal: PINK });
+  const d = potential(near, hp5, P) - potential(far, hp5, P);
+  const d0 = potential(near, hp5, DEFAULT_PARAMS) - potential(far, hp5, DEFAULT_PARAMS);
+  const w = DEFAULT_PARAMS.goalNear * goalLevelValue(2, P);
+  assert.ok(Math.abs(d - d0 - w * (1 - 1 / 5)) < 1e-9, `${d - d0} vs ${w * (1 - 1 / 5)}`);
+  for (const goal of [null, 'off', GOLD]) assert.equal(potential(near, hp5, G({ goal })), potential(near, hp5, DEFAULT_PARAMS));
+});
+
+test('想做心 Lv4：先合成心系（雪靈狐 → 心 Lv3）；沒有想做的、想做別系的先拿步數（湊 4 個水滴）', () => {
+  const top = (P) => solve(boardGoal, hp5, { depth: 3, timeMs: 1e9, ...P })[0];
+  const water = top({});
+  console.log('   沒有想做的:', fmt(water.action), water.plan.map((p) => fmt(p.action)).join(' '));
+  assert.notEqual(fmt(water.action), 'C2↔C3');
+  assert.notEqual(fmt(top({ goal: FIRE }).action), 'C2↔C3');
+  assert.equal(fmt(top({ goal: PINK }).action), 'C2↔C3');
+  assert.equal(fmt(top({ goal: '3' }).action), 'C2↔C3', '設定頁存的字串');
+  const r = solve(boardGoal, hp5, { depth: 3, timeMs: 1e9, goal: PINK }).find((x) => fmt(x.action) === 'C2↔C3');
+  assert.equal(r.extra, 0, '顯示的這一步多賺步數不含材料的分數');
+  // 路線預計多賺的步數也不含材料的分數：沒有想做的時候照同一條路線走，算出來一樣
+  let b = boardGoal, ctx = hp5, f = 1, want = 0;
+  for (const a of [r.action, ...r.plan.map((p) => p.action)]) {
+    const x = applyAction(b, a, ctx, DEFAULT_PARAMS, true);
+    want += f * x.steps; f *= DEFAULT_PARAMS.discount; b = x.board; ctx = x.ctx;
+  }
+  assert.ok(Math.abs(r.steps - want) < 1e-9, `${r.steps} vs ${want}`);
 });
 
 console.log(`\n${pass} 項通過`);

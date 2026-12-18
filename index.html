@@ -45,6 +45,16 @@
     </div>
 
     <div id="adviceCard" class="card advice" hidden>
+      <!-- 現在想做哪一種 Lv4：一按就換（設定頁也有）；做出來自動改回「不做」 -->
+      <div class="goal-row" role="group" aria-label="現在想做哪一種 Lv4">
+        <span class="goal-label">想做 Lv4</span>
+        <button class="goal-btn" data-goal="off" aria-pressed="true">不做</button>
+        <button class="goal-btn" data-goal="0" aria-pressed="false" style="--goal-c:#f08a24">火</button>
+        <button class="goal-btn" data-goal="1" aria-pressed="false" style="--goal-c:#2f8be0">水</button>
+        <button class="goal-btn" data-goal="2" aria-pressed="false" style="--goal-c:#33a852">草</button>
+        <button class="goal-btn" data-goal="3" aria-pressed="false" style="--goal-c:#ec5f93">心</button>
+      </div>
+      <div id="goalNote" class="goal-note"></div>
       <div class="advice-steps">
         <div class="steps-big-wrap">
           <span id="stepsBig" class="steps-big"></span>
@@ -91,7 +101,7 @@
     <div id="altCard" class="card alts" hidden>
       <h3>其他選擇</h3>
       <ol id="altList"></ol>
-      <p class="hint">右邊是預計多賺幾步。排名還會看路線騰出幾格（每格算 ≈ 1 步，新掉下來的道具之後比較好合成），丟掉道具也會扣一點（看設定的保守／中間／積極／最積極），所以多賺少一點的也可能排在前面。</p>
+      <p class="hint">右邊是預計多賺幾步。排名還會看路線騰出幾格（每格算 ≈ 1 步，新掉下來的道具之後比較好合成），丟掉道具也會扣一點（看設定的保守／中間／積極／最積極），所以多賺少一點的也可能排在前面。最上面選了「想做 Lv4」時，那一系往上合也會加分（越高級越多、同等級的靠近也加一點），多賺少一點的也可能排在前面。</p>
     </div>
 
     <div class="card gamestate">

@@ -1,8 +1,8 @@
 import {
-  N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES,
-  typeName, typeShort, typeColor, cellName,
+  N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES, MAX_LEVEL, HEAL_EGG,
+  typeName, typeShort, typeColor, cellName, lineageOf, levelOf,
 } from './types.js';
-import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, isDeadSpirit, discardSides, keepRoute, followOrder, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
+import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, isDeadSpirit, discardSides, keepRoute, followOrder, goalLineage, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
@@ -13,7 +13,7 @@ import { VERSION, FILES } from './version.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'm3helper.v1';
-const DATA_VER = 7;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數；v5：蛋、Lv2、Lv3 的步數確認了、可以丟道具；v6：照一開始的路線走到合成；v7：連鎖 2 次 0 步確認了）
+const DATA_VER = 8;     // 儲存資料的版本（v2：寶箱步數上限放寬、連鎖改成依次數；v3：步數規則問一次就固定；v4：建議只看步數；v5：蛋、Lv2、Lv3 的步數確認了、可以丟道具；v6：照一開始的路線走到合成；v7：連鎖 2 次 0 步確認了；v8：可以選想做哪一種 Lv4）
 const MAX_SAMPLES_PER_TYPE = 60;
 const OBSOLETE_SETTINGS = ['extraMul', 'extraOffset', 'chestBonus', 'wChest', 'cascadeBonus'];
 const MAX_DIGIT_SAMPLES = 12;          // 每個數字最多留幾筆字型樣本
@@ -36,7 +36,15 @@ const DEFAULT_SETTINGS = {
   showLabels: true,
   beep: true,           // 算完發出提示音
   workers: 6,           // 同時用幾個背景執行緒（核心）算
+  goal: 'off',          // 現在想做哪一種 Lv4：'off' 或系列 '0'–'3'（建議卡片最上面的按鈕、設定頁都可以選）
 };
+
+// 模擬遊戲（往後看 4 步、丟道具中間、16 局、做出來就停）做心 Lv4 的結果（見 README）
+const GOAL_SIM = '模擬（往後看 4 步、丟道具中間、16 局）：不選的話 40 天內只有 2 局做出心 Lv4；選了平均約 14 天做出來，每天少走約 1 步。';
+// 想做的 Lv4 的說明（設定頁）
+const GOAL_DESC = '選一種：那一系的 Lv0–Lv3 不丟，建議會主動往上合（越高級越重要，同等級的會先湊近），'
+  + '做出來就自動改回「不做」、那隻留著（「至少留幾隻」自動 +1）。其他系照上面的丟道具設定。'
+  + GOAL_SIM;
 
 const SETTING_DEFS = [
   { section: '搜尋' },
@@ -70,6 +78,9 @@ const SETTING_DEFS = [
   { key: 'keepL4_1', label: '水 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
   { key: 'keepL4_2', label: '草 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
   { key: 'keepL4_3', label: '心 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
+  { section: '想做的 Lv4（建議卡片最上面也可以一按就換）' },
+  { key: 'goal', label: '現在想做哪一種 Lv4', type: 'choice', options: [['off', '不做'], ['0', '火 Lv4'], ['1', '水 Lv4'], ['2', '草 Lv4'], ['3', '心 Lv4']],
+    desc: GOAL_DESC },
   { section: '辨識' },
   { key: 'maxDist', label: '認不得的門檻', min: 0.03, max: 0.6, step: 0.01, desc: '和學過的樣本差距大於這個數，就當作看不清楚' },
   { key: 'unsureMargin', label: '不確定的門檻', min: 1, max: 2, step: 0.01, desc: '第二像的種類差距在這個倍數以內，就標黃圈' },
@@ -120,6 +131,7 @@ const S = {
   // 計算建議（在背景執行緒）
   solving: 0,            // 正在算的工作編號（0 = 沒有）
   solveInfo: null,       // {depth, ms, final}
+  goalDone: null,        // 剛做出想做的 Lv4：{gl, keep}（建議卡片最上面顯示，選別的或下一步之後消失）
   // 新版本（見 checkUpdate）
   newVersion: null,      // 伺服器上的版本跟這頁不一樣時，是伺服器上的版本
   updateLater: null,     // 按了「稍後」的那個版本：同一版不再提示
@@ -164,6 +176,7 @@ function load() {
         + (ver === 5 ? '；丟道具多了「最積極」' : ''));
     }
     if (d.settings && ver < 7) migrateChainV7(stored);
+    if (d.settings && ver < 8) S.migrated.push('新增「想做哪一種 Lv4」：建議卡片最上面選一種，那一系不丟、建議會主動往上合，做出來自動改回「不做」、那隻留著');
   } catch (e) {
     console.warn('讀取儲存資料失敗', e);
   }
@@ -655,6 +668,7 @@ function trackMove(codes) {
     stepsBefore: prev.steps,           // 上一個盤面時畫面上的步數（讀得到的話）
     certain: isCertain(det),           // 預計的額外步數只用到已確認的規則
   };
+  S.goalDone = null; // 「做出來了」顯示到下一步（這一步又做出來的話 applyMoveEffects 會再設）
   applyMoveEffects(lm);
   S.lastMove = lm;
   S.note = null;
@@ -663,9 +677,10 @@ function trackMove(codes) {
 
 function applyMoveEffects(lm) {
   const d = lm.det, g = S.game;
-  lm.effects = { steps: 0, hp: 0, guards: [] };
+  lm.effects = { steps: 0, hp: 0, guards: [], goal: null };
   lm.applied = null; // 套用到剩餘步數的額外步數；null 表示沒有連動
   if (d.kind !== 'move') return;
+  goalEffect(lm);
   const extra = lm.reported ?? d.extra;
   if (g.stepsLeft != null && tracking()) {
     const before = g.stepsLeft;
@@ -688,8 +703,32 @@ function revertMoveEffects(lm) {
   if (e.steps && g.stepsLeft != null) g.stepsLeft = Math.max(0, g.stepsLeft - e.steps);
   if (e.hp) g.hp = Math.max(0, g.hp - e.hp);
   for (const k of e.guards) g[k] = false;
-  lm.effects = { steps: 0, hp: 0, guards: [] };
+  if (e.goal) {
+    // 不是這步：想做的 Lv4 還沒做出來，恢復原本的設定
+    S.settings.goal = e.goal.goal;
+    S.settings[e.goal.key] = e.goal.keep;
+    S.goalDone = null;
+  }
+  lm.effects = { steps: 0, hp: 0, guards: [], goal: null };
   lm.applied = null;
+}
+
+// 想做的那一系的 Lv4 代碼（沒有想做的：−1）
+const goalL4 = () => { const gl = goalLineage(S.settings); return gl >= 0 ? gl * 5 + MAX_LEVEL : -1; };
+
+// 剛剛那一步做出想做的 Lv4：自動改回「不做」，那隻留著（那一系「至少留幾隻」改成原本留著的 + 1）
+function goalEffect(lm) {
+  const L4 = goalL4();
+  if (L4 < 0 || !lm.det.steps.some((st) => st.merges.some((m) => m.result === L4))) return;
+  const gl = lineageOf(L4), key = 'keepL4_' + gl;
+  const keep = Math.max(0, Math.round(Number(S.settings[key]) || 0));
+  const before = lm.from.filter((c) => c === L4).length; // 做出來之前盤面上有幾隻（留著的是其中 min(before, keep) 隻）
+  lm.effects.goal = { goal: S.settings.goal, key, keep };
+  S.settings.goal = 'off';
+  S.settings[key] = Math.max(keep, Math.min(before, keep) + 1);
+  S.goalDone = { gl, keep: S.settings[key] };
+  // 路線是照想做的 Lv4 算的：重新算
+  S.follow = []; S.routeId = null;
 }
 
 // 使用者改正了目前盤面的辨識結果：重新判斷剛剛那一步
@@ -1220,17 +1259,74 @@ function careText() {
   if (!acts.length) return '';
   const last = g.stepsLeft === 1 ? '只剩 1 步，用掉就天黑。' : '';
   const lines = [];
+  // 想做的 Lv4 是同一系：註明會用掉多少材料（Lv k = 3^k 顆蛋），要不要做還是使用者決定
+  const gl = goalLineage(S.settings);
+  const use = (c) => (gl >= 0 && lineageOf(c) === gl && levelOf(c) < MAX_LEVEL
+    ? `（想做${LINEAGES[gl].name} Lv4：會用掉 ${3 ** levelOf(c)} 顆蛋的材料，做 1 隻要 81 顆）` : '');
   const heals = acts.filter((a) => a.type === 'heal').map((a) => cellName(a.a));
-  if (heals.length) lines.push(`缺血（${g.hp}/${g.maxHp}）：${heals.join('、')} 的治療蛋可以拖到巢穴補血。`);
+  if (heals.length) lines.push(`缺血（${g.hp}/${g.maxHp}）：${heals.join('、')} 的治療蛋可以拖到巢穴補血${use(HEAL_EGG)}。`);
   for (const a of acts.filter((x) => x.type === 'guard')) {
-    lines.push(`${cellName(a.a)} 的雪靈狐可以放上${a.side === 'L' ? '左' : '右'}邊的守衛處。`);
+    lines.push(`${cellName(a.a)} 的雪靈狐可以放上${a.side === 'L' ? '左' : '右'}邊的守衛處${use(S.settings.foxCode)}。`);
   }
   return `提醒：${lines.join('')}要花 1 步、不會多給步數，所以沒算進上面的建議，做不做你決定。${last}`;
+}
+
+// 盤面上想做的那一系各等級有幾隻
+function goalStock(codes, gl) {
+  const lv = [0, 0, 0, 0, 0];
+  for (const c of codes) if (lineageOf(c) === gl) lv[levelOf(c)]++;
+  return lv;
+}
+
+// 建議卡片最上面：想做哪一種 Lv4 的按鈕、材料進度、做出來了
+function renderGoal() {
+  const gl = goalLineage(S.settings);
+  for (const b of document.querySelectorAll('.goal-btn')) {
+    const on = b.dataset.goal === (gl >= 0 ? String(gl) : 'off');
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  const note = $('goalNote');
+  const d = S.goalDone;
+  note.classList.toggle('done', !!d && gl < 0);
+  if (d && gl < 0) {
+    const name = LINEAGES[d.gl].name;
+    note.textContent = `做出${name} Lv4 了！已經改回「不做」，這隻會留著（設定：${name} Lv4 至少留 ${d.keep} 隻）。想再做一隻就再按一次「${name}」。`;
+    return;
+  }
+  if (gl < 0) { note.textContent = ''; return; }
+  const name = LINEAGES[gl].name;
+  let txt = `想做${name} Lv4：${name}系不丟，建議會先往上合（每天大約少走 1 步），做出來自動改回「不做」。`;
+  if (S.cur && S.cur.codes && !S.cur.dark) {
+    const lv = goalStock(S.cur.codes, gl);
+    const eggs = lv[0] + 3 * lv[1] + 9 * lv[2] + 27 * lv[3];
+    const parts = [3, 2, 1, 0].filter((L) => lv[L]).map((L) => `${typeName(gl * 5 + L)} ×${lv[L]}`);
+    txt += `盤面上的材料：${parts.length ? parts.join('、') : '沒有'}（約 ${eggs} 顆蛋，做 1 隻要 81 顆）`
+      + (lv[MAX_LEVEL] ? `，已經有 ${lv[MAX_LEVEL]} 隻${name} Lv4` : '') + '。';
+  }
+  note.textContent = txt;
+}
+
+// 換想做的 Lv4（主畫面的按鈕、設定頁）：路線是照原本的算的，重新算
+function setGoal(v) {
+  const prev = goalLineage(S.settings);
+  S.settings.goal = v;
+  S.goalDone = null;
+  if (goalLineage(S.settings) !== prev) { S.follow = []; S.routeId = null; }
+  save();
+  if (S.view === 'main' && S.cur && S.cur.codes && !S.cur.dark) {
+    S.solvedKey = S.lastKey + '#' + gameKey();
+    runSolve();
+  } else {
+    S.solvedKey = '';
+    renderAll();
+  }
 }
 
 function renderAdvice() {
   const card = $('adviceCard'), alt = $('altCard');
   const has = S.cur && S.cur.codes;
+  renderGoal();
   $('onboarding').hidden = !!S.cur;
   if (S.cur && S.cur.dark) {
     card.hidden = false; alt.hidden = true;
@@ -1303,7 +1399,20 @@ function renderAdvice() {
     : fr && r === fr ? '照上一步的路線。' + gain
     : fr && S.altIndex === 0 ? `換了路線：原本的路線接下來預計多賺 ${fmtSteps(fr.steps)}、騰出 ${freed(fr)} 格，這條 ${fmtSteps(r.steps)}、騰出 ${freed(r)} 格。`
     : gain;
-  $('advicePlan').textContent = route + (shown.length
+  // 想做的 Lv4：這條路線會做出來的話說一聲；為了往上合排在多賺比較多步的路線前面時也說
+  const gl = goalLineage(S.settings);
+  let goalLine = '';
+  if (gl >= 0) {
+    const L4 = gl * 5 + MAX_LEVEL, name = LINEAGES[gl].name;
+    const makes = (x) => x.merges.some((m) => m.result === L4);
+    if (makes(r)) goalLine = `這步做出${name} Lv4！`;
+    else if (r.plan.some(makes)) goalLine = `照這條路線會做出${name} Lv4。`;
+    // 排在多賺比較多步的路線前面、而且這條路線有合成那一系的：多半是為了往上合（不然是騰出的空間之類的）
+    const most = Math.max(...res.map((x) => x.steps));
+    const grows = [r, ...r.plan].some((x) => x.merges.some((m) => lineageOf(m.code) === gl));
+    if (S.altIndex === 0 && grows && most - r.steps >= 0.5) goalLine += `為了往上合${name}系，排在多賺 ${fmtSteps(most)} 的路線前面。`;
+  }
+  $('advicePlan').textContent = goalLine + route + (shown.length
     ? `之後：${shown.map((p) => shortAction(p.action) + (p.merges.length ? `（${describeMerges(p.merges)}，騰出 ${p.freed} 格）` : '')).join(' → ')}。`
     : '') + tail + keepChest;
   const list = $('altList');
@@ -1966,7 +2075,11 @@ function renderSettings() {
         input.appendChild(o);
       }
       input.value = String(S.settings[d.key] ?? DEFAULT_SETTINGS[d.key]);
-      input.addEventListener('change', () => { S.settings[d.key] = input.value; settingsChanged(); });
+      if (d.key === 'goal') input.value = goalLineage(S.settings) >= 0 ? String(goalLineage(S.settings)) : 'off';
+      input.addEventListener('change', () => {
+        if (d.key === 'goal') { setGoal(input.value); return; }
+        S.settings[d.key] = input.value; settingsChanged();
+      });
     } else {
       input = document.createElement('input');
       input.type = 'number';
@@ -2092,6 +2205,7 @@ function bind() {
   $('btnCalibrate').addEventListener('click', openCalib);
   $('btnTeach').addEventListener('click', openTeach);
   $('btnSettings').addEventListener('click', () => { renderSettings(); $('dataBox').hidden = true; show('settings'); });
+  for (const b of document.querySelectorAll('.goal-btn')) b.addEventListener('click', () => setGoal(b.dataset.goal));
 
   const cc = $('calibCanvas');
   cc.addEventListener('pointerdown', onCalibDown);
