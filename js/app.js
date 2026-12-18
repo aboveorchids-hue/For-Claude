@@ -39,17 +39,21 @@ const DEFAULT_SETTINGS = {
   goal: 'off',          // 現在想做哪一種 Lv4：'off' 或系列 '0'–'3'（建議卡片最上面的按鈕、設定頁都可以選）
 };
 
+// 選了想做的 Lv4 時最多往後看幾步（設定的比這個少就照設定）。模擬（丟道具中間、16 局）做心 Lv4：
+// 往後看 4 步比 6 步早 1.7 ± 0.9 天做出來、每天走的步數差不多；沒選的時候是 6 步每天多走 2 步左右，所以只有選了才少看
+const GOAL_DEPTH = 4;
 // 模擬遊戲（丟道具中間、16 局、做出來就停）做心 Lv4 的結果（見 README）
-const GOAL_SIM = '模擬（丟道具中間、16 局）做心 Lv4：往後看 6 步時，不選的話 20 天內都沒做出來；選了平均約 16.5 天做出來，代價是每天少走約 4 步（15.0 → 10.7 步）。'
-  + '往後看 4 步時，不選的話 40 天內 16 局只有 2 局做出來；選了平均約 14 天，每天少走 1–2 步。';
+const GOAL_SIM = '模擬（丟道具中間、16 局）做心 Lv4：不選的話（往後看 6 步）20 天內 16 局都沒做出來，每天約走 15 步；'
+  + `選了（往後看 ${GOAL_DEPTH} 步）平均約 14 天做出來，每天約走 11.6 步。選了還照樣看 6 步的話平均要 16.5 天、每天 10.7 步，所以選了會自動少看。`;
 // 想做的 Lv4 的說明（設定頁）
 const GOAL_DESC = '選一種：那一系的 Lv0–Lv3 不丟，建議會主動往上合（越高級越重要，同等級的會先湊近），'
-  + '做出來就自動改回「不做」、那隻留著（「至少留幾隻」自動 +1）。其他系照上面的丟道具設定。'
+  + `往後看最多 ${GOAL_DEPTH} 步（「最多往後看幾步」比 ${GOAL_DEPTH} 少就照設定）。`
+  + '做出來就自動改回「不做」、那隻留著（「至少留幾隻」自動 +1），往後看的步數也回到設定的。其他系照上面的丟道具設定。'
   + GOAL_SIM;
 
 const SETTING_DEFS = [
   { section: '搜尋' },
-  { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久：iPad 上 6 步約 1 秒、10 步約 5 秒、12 步約 8 秒，再多可能要幾十秒；開著丟道具時每一步多了十幾種走法，會再慢一些' },
+  { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久：iPad 上 6 步約 1 秒、10 步約 5 秒、12 步約 8 秒，再多可能要幾十秒；開著丟道具時每一步多了十幾種走法，會再慢一些。選了「想做 Lv4」的時候最多只看 4 步（模擬做得比較快），做出來或改回「不做」就回到這裡設定的步數' },
   { key: 'workers', label: '同時用幾個核心算', min: 1, max: 8, step: 1, desc: 'iPad Pro M2 有 8 個核心；開越多算越快，但比較耗電、比較熱，遊戲也可能稍微卡一下。1 = 只用一個' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { key: 'beep', label: '算完發出提示音', type: 'bool', desc: '每次算出建議時「叮」一聲。iPad 開著靜音時聽不到' },
@@ -576,7 +580,7 @@ function rememberFollow(r) {
 
 function runSolve() {
   if (!S.cur || !S.cur.codes) return;
-  const base = { board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent], follow: followOrder(S.follow, S.routeId) }, params: { ...S.settings, timeMs: Infinity } }; // 不限時間：一定算到設定的步數
+  const base = { board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent], follow: followOrder(S.follow, S.routeId) }, params: { ...S.settings, depth: searchDepth(), timeMs: Infinity } }; // 不限時間：一定算到設定的步數（想做 Lv4 時見 searchDepth）
   S.results = []; S.altIndex = 0; S.solveInfo = null;
   if (workerOk) {
     // 上一個還沒算完的盤面已經過時：直接停掉重開
@@ -716,6 +720,11 @@ function revertMoveEffects(lm) {
 
 // 想做的那一系的 Lv4 代碼（沒有想做的：−1）
 const goalL4 = () => { const gl = goalLineage(S.settings); return gl >= 0 ? gl * 5 + MAX_LEVEL : -1; };
+
+// 這次搜尋最多往後看幾步：設定的步數；選了想做的 Lv4 時最多 GOAL_DEPTH 步。
+// 設定本身不改，所以做出來、改回「不做」或按「不是這步」恢復時，都自動回到設定的步數
+function settingDepth() { return Math.round(Number(S.settings.depth)) || DEFAULT_PARAMS.depth; }
+function searchDepth() { return goalLineage(S.settings) >= 0 ? Math.min(settingDepth(), GOAL_DEPTH) : settingDepth(); }
 
 // 剛剛那一步做出想做的 Lv4：自動改回「不做」，那隻留著（那一系「至少留幾隻」改成原本留著的 + 1）
 function goalEffect(lm) {
@@ -1297,7 +1306,11 @@ function renderGoal() {
   }
   if (gl < 0) { note.textContent = ''; return; }
   const name = LINEAGES[gl].name;
-  let txt = `想做${name} Lv4：${name}系不丟，建議會先往上合，做出來自動改回「不做」。代價是每天少走幾步（模擬：往後看 6 步約少 4 步、4 步約少 1–2 步）。`;
+  // 往後看的步數：設定的比 GOAL_DEPTH 多就自動少看；代價照平常看幾步寫（模擬：平常 6 步每天約 15 步、4 步約 12.7 步）
+  const cap = searchDepth() < settingDepth();
+  let txt = `想做${name} Lv4：${name}系不丟，建議會先往上合` + (cap ? `，往後看改成最多 ${searchDepth()} 步（模擬做得比較快）` : '')
+    + '，做出來自動改回「不做」。代價是每天少走'
+    + (settingDepth() > GOAL_DEPTH ? '約 3–4 步（模擬：平常往後看 6 步每天約 15 步，想做時約 11.6 步）。' : ' 1–2 步（模擬：往後看 4 步每天約 12.7 → 11.6 步）。');
   if (S.cur && S.cur.codes && !S.cur.dark) {
     const lv = goalStock(S.cur.codes, gl);
     const eggs = lv[0] + 3 * lv[1] + 9 * lv[2] + 27 * lv[3];
@@ -1345,11 +1358,11 @@ function renderAdvice() {
   const res = S.results;
   const meta = $('adviceMeta');
   const si = S.solveInfo;
-  // 設定的「最多往後看幾步」比預設少、而且就是停在那裡：寫出來（看得淺比較容易來回換）
-  const maxD = Math.round(Number(S.settings.depth)) || DEFAULT_PARAMS.depth;
-  const capped = si && si.final && maxD < DEFAULT_PARAMS.depth && si.depth >= maxD;
+  // 設定的「最多往後看幾步」比預設少、而且就是停在那裡：寫出來（看得淺比較容易來回換）；想做 Lv4 時自動少看也寫出來
+  const setD = settingDepth(), maxD = searchDepth(), goalCap = maxD < setD;
+  const capped = si && si.final && si.depth >= maxD && (goalCap || maxD < DEFAULT_PARAMS.depth);
   meta.textContent = si && si.final
-    ? `往後看了 ${si.depth} 步` + (capped ? `（設定的上限，預設是 ${DEFAULT_PARAMS.depth} 步）` : '')
+    ? `往後看了 ${si.depth} 步` + (!capped ? '' : goalCap ? `（想做 Lv4 時最多看 ${maxD} 步，設定是 ${setD} 步）` : `（設定的上限，預設是 ${DEFAULT_PARAMS.depth} 步）`)
       + `・${(si.ms / 1000).toFixed(1)} 秒` + (si.threads > 1 ? `（${si.threads} 核心）` : '') + `・丟道具：${discardModeLabel()}・v${VERSION}`
     : '';
   if (!res.length && S.solving) {
