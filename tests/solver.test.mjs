@@ -203,14 +203,27 @@ const shotNoon = Int8Array.from([
   '橘蛋 WATER3 FIRE3 PINK3 小火龍 葉苞',
 ].flatMap((r) => r.split(' ').map((n) => (n in T ? T[n] : code({ GRASS, WATER, FIRE, PINK }[n.slice(0, -1)], 3)))));
 
-test('截圖的盤面、往後看 8 步：直接走的第一步（D4↔E4）一定深入算，排在「先白換 A1↔B1 再走 D4↔E4」前面', () => {
+test('截圖的盤面、往後看 8 步：路線的下一步一定深入算，「先白換 A1↔B1 再走」這種路線排在直接走的後面', () => {
   // 用不算空格價值的評分（這個盤面那時候才會出現「先白換」的路線）；深入算路線裡的走法跟評分無關
-  const res = solve(shotNoon, { hp: 5, maxHp: 5, stepsLeft: null }, { depth: 8, timeMs: 1e9, wFresh: 0 });
-  const find = (n) => res.find((x) => x.action.type === 'swap' && fmt(x.action) === n);
-  const direct = find('D4↔E4'), waste = find('A1↔B1');
-  assert.ok(waste.plan.length && fmt(waste.plan[0].action) === 'D4↔E4', '白換的路線接著走 D4↔E4');
-  assert.equal(direct.depth, 8, 'D4↔E4 有看滿 8 步');
-  assert.ok(direct.score > waste.score, `直接走 ${direct.score.toFixed(2)} > 先白換 ${waste.score.toFixed(2)}`);
+  const P = { depth: 8, timeMs: 1e9, wFresh: 0 };
+  const res = solve(shotNoon, { hp: 5, maxHp: 5, stepsLeft: null }, P);
+  const byKey = (a) => res.find((x) => actionKey(x.action) === actionKey(a));
+  for (const x of res.slice(0, 5)) {
+    if (x.plan.length) assert.equal(byKey(x.plan[0].action).depth, 8, `${fmt(x.action)} 路線的下一步 ${fmt(x.plan[0].action)} 有看滿 8 步`);
+  }
+  // 第一步沒合成、拿掉以後之後每一步合成的都一樣（白換一步）：直接走的分數比較高
+  const PP = { ...DEFAULT_PARAMS, ...P };
+  const replay = (acts) => {
+    let b = shotNoon, ctx = { hp: 5, maxHp: 5, stepsLeft: null };
+    return acts.map((a) => { const r = applyAction(b, a, ctx, PP); b = r.board; ctx = r.ctx; return r.merges.map((m) => m.n + ':' + m.extra).join('+'); }).join('|');
+  };
+  const waste = res.filter((x) => x.action.type === 'swap' && !x.merges.length && x.plan.length > 0
+    && replay([x, ...x.plan].map((p) => p.action)).split('|').slice(1).join('|') === replay(x.plan.map((p) => p.action)));
+  assert.ok(waste.some((x) => fmt(x.action) === 'A1↔B1'), '以前建議的「先白換 A1↔B1」');
+  for (const x of waste) {
+    const d = byKey(x.plan[0].action);
+    assert.ok(d.score > x.score, `直接走 ${fmt(d.action)} ${d.score.toFixed(2)} > 先白換 ${fmt(x.action)} ${x.score.toFixed(2)}`);
+  }
 });
 
 test('截圖的盤面（以前一直建議 A1↔B1）：現在的路線 8 步裡合成好幾次，沒有同一組換來換去', () => {
@@ -668,6 +681,28 @@ test('丟道具：上面的往下掉、最上面補新道具；扣 1 步、騰�
   // 最左一直行中間那格：只有上面的往下掉，下面的不動
   const a = applyAction(boardDiag, { type: 'discard', a: at('A3') }, ctx, DEFAULT_PARAMS);
   assert.deepEqual([1, 2, 3, 4, 5, 6].map((k) => a.board[at('A' + k)]), [UNKNOWN, T.治療蛋, T.水滴, T.綠蛋, T.金元寶, T.葉芽]);
+});
+
+test('掉下來湊成的合成：橫的放最左邊那格，直的放最上面、往下掉到最下面（使用者說的）', () => {
+  // 第 4 排 B4–E4 四個水殼（不是自己交換的那格）：水龜放最左邊的 B4
+  const h = Int8Array.from(boardDiag);
+  for (const x of ['B4', 'C4', 'D4', 'E4']) h[at(x)] = T.水殼;
+  const rh = resolve(h, null, DEFAULT_PARAMS);
+  assert.equal(rh.merges[0].n, 4);
+  assert.equal(cellName(rh.merges[0].anchor), 'B4');
+  assert.equal(rh.board[at('B4')], T.水龜);
+  // 治療蛋 A1、A2、A3、A4（使用者的例子）：粉靈放 A1，A2–A4 空出來後往下掉到 A4，A1–A3 補新道具
+  const v = Int8Array.from(boardDiag);
+  for (const x of ['A1', 'A2', 'A3', 'A4']) v[at(x)] = T.治療蛋;
+  const rv = resolve(v, null, DEFAULT_PARAMS);
+  assert.equal(rv.merges[0].n, 4);
+  assert.deepEqual([1, 2, 3, 4].map((k) => rv.board[at('A' + k)]), [UNKNOWN, UNKNOWN, UNKNOWN, T.粉靈]);
+  // 自己交換合成的還是落在交換過去的那一格
+  const s = Int8Array.from(boardDiag);
+  for (const x of ['B4', 'C4', 'E4']) s[at(x)] = T.水殼;
+  s[at('D5')] = T.水殼;
+  const sw = applyAction(s, { type: 'swap', a: at('D4'), b: at('D5') }, hp5, DEFAULT_PARAMS);
+  assert.equal(cellName(sw.merges[0].anchor), 'D4');
 });
 
 test('丟道具：丟掉後上面掉下來湊成 3 個也會合成', () => {
