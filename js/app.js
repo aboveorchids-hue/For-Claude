@@ -2,7 +2,7 @@ import {
   N, UNKNOWN, OTHER, LINEAGES, DEFAULT_FOX, ALL_CODES, MAX_LEVEL, HEAL_EGG,
   typeName, typeShort, typeColor, cellName, lineageOf, levelOf,
 } from './types.js';
-import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, isDeadSpirit, discardSides, keepRoute, followOrder, goalLineage, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
+import { solve, mergeParts, findGroups, actionKey, isChest, chainCount, chestValue, careActions, isDeadSpirit, isEggLift, discardSides, keepRoute, followOrder, goalLineage, CHAIN_MAX, DEFAULT_PARAMS } from './solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS, STEP_MAX } from './learn.js';
 import { readCounter, labelGlyphs, stepRectFromBoard, glyphDistance, GLYPH_LEN } from './digits.js';
 import {
@@ -53,7 +53,7 @@ const GOAL_DESC = '選一種：那一系的 Lv0–Lv3 不丟，建議會主動�
 
 const SETTING_DEFS = [
   { section: '搜尋' },
-  { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久：iPad 上 6 步約 1 秒、10 步約 5 秒、12 步約 8 秒，再多可能要幾十秒；開著丟道具時每一步多了十幾種走法，會再慢一些。選了「想做 Lv4」的時候最多只看 4 步（模擬做得比較快），做出來或改回「不做」就回到這裡設定的步數' },
+  { key: 'depth', label: '最多往後看幾步', min: 1, max: 16, step: 1, desc: '一定算到這麼多步才給建議（剩的步數不夠走那麼遠時會提早算完）。步數越多越久（測試用的電腦、6 個核心）：6 步約 1 秒、8 步約 3 秒、10 步約 8 秒、12 步約 20 秒，再多可能要幾分鐘；開著丟道具時每一步多了十幾種走法，會再慢一些。選了「想做 Lv4」的時候最多只看 4 步（模擬做得比較快），做出來或改回「不做」就回到這裡設定的步數' },
   { key: 'workers', label: '同時用幾個核心算', min: 1, max: 8, step: 1, desc: 'iPad Pro M2 有 8 個核心；開越多算越快，但比較耗電、比較熱，遊戲也可能稍微卡一下。1 = 只用一個' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { key: 'beep', label: '算完發出提示音', type: 'bool', desc: '每次算出建議時「叮」一聲。iPad 開著靜音時聽不到' },
@@ -78,7 +78,7 @@ const SETTING_DEFS = [
   { key: 'chest4', label: '點開寶箱 Lv4 給的步數', min: 0, max: STEP_MAX, step: 1 },
   { section: '丟道具（最左、最右一直行和最下排往外拖，扣 1 步）' },
   { key: 'discardMode', label: '多常建議丟道具', type: 'choice', options: [['safe', '保守'], ['mid', '中間'], ['bold', '積極'], ['max', '最積極'], ['off', '不丟']],
-    desc: '丟掉的道具本來可能合成，越積極越不在乎。模擬的每天平均走幾步：往後看 4 步玩 30 天，不丟 9.6、保守 11.4、中間 15.2、積極 22.2；往後看 6 步玩 10 天，不丟 13.6、保守 16.3、中間 16.3、積極 21.1、最積極 37.8（每天丟 9.4 個，其中 Lv2 4.0 個；有 35/160 天走到模擬的上限 80 步，實際可能更多）。越積極，盤面上留下的高等靈獸越少（天黑時的 Lv3：不丟 6.0、中間 2.2、積極 1.3、最積極 0.4），之後比較難合成 Lv4' },
+    desc: '可以丟的：最左、最右一直行和最下排的道具（往外拖出去），還有第 1 排的治療蛋（往上拖到巢穴，滿血也可以；缺血的話順便補血）。各扣 1 步。丟掉的道具本來可能合成，越積極越不在乎。模擬的每天平均走幾步（改排名方法之前量的，現在每一種都丟得比較少）：往後看 4 步玩 30 天，不丟 9.6、保守 11.4、中間 15.2、積極 22.2；往後看 6 步玩 10 天，不丟 13.6、保守 16.3、中間 16.3、積極 21.1、最積極 37.8（每天丟 9.4 個，其中 Lv2 4.0 個；有 35/160 天走到模擬的上限 80 步，實際可能更多）。越積極，盤面上留下的高等靈獸越少（天黑時的 Lv3：不丟 6.0、中間 2.2、積極 1.3、最積極 0.4），之後比較難合成 Lv4' },
   { key: 'keepL4_0', label: '火 Lv4 至少留幾隻', min: 0, max: 36, step: 1, desc: '火、水、草、心 4 種都一樣：Lv4 不能再合成，丟掉不扣分；後期關卡要用的先留著，盤面上超過這個數的才建議丟。你自己丟了也認得出來' },
   { key: 'keepL4_1', label: '水 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
   { key: 'keepL4_2', label: '草 Lv4 至少留幾隻', min: 0, max: 36, step: 1 },
@@ -694,7 +694,8 @@ function applyMoveEffects(lm) {
     lm.applied = extra;
   }
   for (const st of d.steps) {
-    if (st.action.type === 'heal' && g.hp < g.maxHp) { g.hp++; lm.effects.hp++; }
+    // 往上消除第 1 排的治療蛋也是拖到巢穴：缺血的話一樣補 1 滴
+    if ((st.action.type === 'heal' || isLift(st.action, st.piece)) && g.hp < g.maxHp) { g.hp++; lm.effects.hp++; }
     if (st.action.type === 'guard') {
       const k = 'guard' + st.action.side;
       if (!g[k]) { g[k] = true; lm.effects.guards.push(k); }
@@ -1004,12 +1005,16 @@ const pieceName = (c) => (Number.isInteger(c) && c >= 0 && c <= OTHER ? typeName
 const curPiece = (i) => (S.cur && S.cur.codes ? S.cur.codes[i] : null);
 // 丟道具往哪邊拖：「往下」，角落「往左或往下」
 const discardWay = (i) => discardSides(i).map((s) => '往' + s).join('或');
+// 往上消除第 1 排的治療蛋（丟道具的一種：滿血也可以，缺血的話順便補 1 滴）。up 是 solver 列行動時標的
+const isLift = (act, piece) => act.type === 'discard' && (!!act.up || isEggLift(piece, act.a));
+const hpMissing = () => S.game.hp < S.game.maxHp;
 
 function describeAction(act, piece = curPiece(act.a)) {
   if (act.type === 'swap') return `交換 ${cellName(act.a)} ↔ ${cellName(act.b)}（${dirWord(act.a, act.b)}）`;
   if (act.type === 'heal') return `把 ${cellName(act.a)} 的治療蛋拖到巢穴補血`;
   if (act.type === 'guard') return `把 ${cellName(act.a)} 的${typeName(S.settings.foxCode)}放上${act.side === 'L' ? '左' : '右'}邊守衛處`;
   if (act.type === 'chest') return `點一下 ${cellName(act.a)} 的寶箱`;
+  if (isLift(act, piece)) return `往上消除 ${cellName(act.a)} 的治療蛋（拖到巢穴，${hpMissing() ? '順便補 1 滴血' : '滿血也可以'}）`;
   if (act.type === 'discard') return `丟掉 ${cellName(act.a)} 的${pieceName(piece)}（${discardWay(act.a)}拖出去）`;
   return '';
 }
@@ -1019,6 +1024,7 @@ function shortAction(act) {
   if (act.type === 'heal') return `${cellName(act.a)} 補血`;
   if (act.type === 'guard') return `${cellName(act.a)} 守衛`;
   if (act.type === 'chest') return `${cellName(act.a)} 開寶箱`;
+  if (isLift(act)) return `往上消 ${cellName(act.a)}`;
   if (act.type === 'discard') return `丟 ${cellName(act.a)}`;
   return '';
 }
@@ -1028,6 +1034,7 @@ function pastAction(act, piece) {
   if (act.type === 'heal') return `${cellName(act.a)} 的治療蛋補血`;
   if (act.type === 'guard') return `${cellName(act.a)} 的${typeName(S.settings.foxCode)}放上${act.side === 'L' ? '左' : '右'}邊守衛處`;
   if (act.type === 'chest') return `點開 ${cellName(act.a)} 的寶箱`;
+  if (isLift(act, piece)) return `往上消除 ${cellName(act.a)} 的治療蛋`;
   if (act.type === 'discard') return `丟掉 ${cellName(act.a)} 的${pieceName(piece)}`;
   return '';
 }
@@ -1051,7 +1058,8 @@ function detailText(r) {
     parts.push(next ? '這步先排位置，之後才合成' : '這步不會立即合成');
   } else if (r.action.type === 'discard') {
     const piece = curPiece(r.action.a);
-    parts.push((isDeadSpirit(piece) ? `${pieceName(piece)} 不能再合成，丟掉不可惜` : '上面的往下掉、最上面補 1 個新道具')
+    parts.push((isLift(r.action, piece) ? '第 1 排上面沒有東西，只有那格補 1 個新道具' + (hpMissing() ? '，血量 +1' : '')
+      : isDeadSpirit(piece) ? `${pieceName(piece)} 不能再合成，丟掉不可惜` : '上面的往下掉、最上面補 1 個新道具')
       + (r.plan.some((p) => p.merges.length) ? '，之後才合成' : ''));
   }
   const k = chainCount(r.merges);
@@ -1395,12 +1403,13 @@ function renderAdvice() {
   let shown = [], tail;
   if (changes(r)) {
     tail = r.action.type === 'chest' ? '點開後上面會掉新道具，下一步到時候再算。'
-      : dropOnly(r) ? '丟掉後最上面會補新道具，下一步到時候再算。' : '這步合成後會掉新道具，下一步到時候再算。';
+      : dropOnly(r) ? (isLift(r.action, curPiece(r.action.a)) ? '消除後那格會補新道具' : '丟掉後最上面會補新道具') + '，下一步到時候再算。'
+      : '這步合成後會掉新道具，下一步到時候再算。';
   } else {
     const k = r.plan.findIndex(changes);
     shown = k >= 0 ? r.plan.slice(0, k + 1) : r.plan.slice(0, 1);
     tail = k < 0 ? '往後看的步數內沒有合成。' : shown[k].action.type === 'chest' ? ''
-      : dropOnly(shown[k]) ? '丟掉後會補新道具，之後到時候再算。' : '合成後會掉新道具，之後到時候再算。';
+      : dropOnly(shown[k]) ? (isLift(shown[k].action) ? '消除後' : '丟掉後') + '會補新道具，之後到時候再算。' : '合成後會掉新道具，之後到時候再算。';
   }
   // 照一開始的路線走（還沒走到掉新道具那一步）：寫出這是路線的第幾步。
   // 沒鎖住、換了路線時寫出兩條各自還能多賺幾步、騰出幾格（原路線已經走掉的那步兩條都一樣，都從現在的盤面算起）。
@@ -1541,7 +1550,7 @@ function drawAction(g, act, G, cellRect, center, secondary) {
     g.font = '22px -apple-system, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
     g.fillText('👆', c.x + G.cw * 0.12, c.y + G.ch * 0.12);
     tip = c;
-  } else if (act.type === 'discard') {
+  } else if (act.type === 'discard' && !isLift(act, secondary ? undefined : curPiece(act.a))) {
     // 往外拖出棋盤：最左一直行往左、最右一直行往右、最下排往下（角落畫左右那邊）。
     // 垃圾桶畫在格子裡靠內側，箭頭從格子中間畫到棋盤邊
     const c = center(act.a), side = discardSides(act.a)[0];
@@ -1553,12 +1562,13 @@ function drawAction(g, act, G, cellRect, center, secondary) {
     g.fillText('🗑️', c.x - d.x * G.cw * 0.22, c.y - d.y * G.ch * 0.22);
     tip = c;
   } else {
+    // 補血、往上消除治療蛋：往上拖到巢穴；放守衛處：拖到左上、右上
     const c = center(act.a);
     const to = { x: act.type === 'guard' ? (act.side === 'L' ? G.x0 + 4 : G.x0 + G.bw - 4) : c.x, y: G.y0 - 2 };
     arrow(g, c, to, color, secondary, false);
     g.setLineDash([]);
     g.font = '18px -apple-system, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
-    g.fillText(act.type === 'heal' ? '❤️' : '🛡️', c.x, c.y);
+    g.fillText(act.type === 'guard' ? '🛡️' : act.type === 'heal' || hpMissing() ? '❤️' : '🗑️', c.x, c.y);
     tip = c;
   }
   if (secondary) {

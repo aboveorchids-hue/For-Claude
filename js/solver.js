@@ -26,6 +26,12 @@ export const DEFAULT_PARAMS = {
   timeMs: 1500,        // 每次最多想多久（毫秒）：一層一層加深，時間到就用算完的最深那層
   beam: 12,            // 往後每一層只展開最好的幾個（越後面越少，見 beamAt）
   rootBeam: 20,        // 看 3 步以上時，第一步只深入算前幾名
+  // 往後每一層只展開前幾名時怎麼排（見 bestValue）：'leaf' = 這一步騰出的格子照走到最後才算的折扣算（路線的分數本來就是這樣算）。
+  // 以前照下一步就算（'next'）：丟道具馬上騰出 1 格，排名比白換一步高 0.15 分（−0.7 + 0.85），
+  // 錄影的 25 個盤面每層前 12 名平均 8.3 個是丟道具、只有 0.5 個是沒合成的交換（鋪路、之後才合成的走法幾乎排不進去），
+  // 看越多步越常規劃成一連串丟道具；往上消除治療蛋又多了幾個這種選項。改了之後同樣 25 個盤面往後看 6 步，
+  // 找到的最好路線 18 個分數比較高、4 個比較低（平均 +0.5 分）。模擬（丟道具中間、16 局、20 天）見 README
+  beamKey: 'leaf',
   discount: 0.85,      // 越後面的步驟越不確定（會有新道具掉下來）
   // 額外步數：合成數量每多 1 個（超過 3 個的部分）給的步數，依被合成的道具等級
   ex0: 1, ex1: 3, ex2: 9, ex3: 27, // 使用者確認（一級是前一級的 3 倍）
@@ -155,6 +161,9 @@ function goalNearValue(b, P) {
 }
 
 // 往哪邊丟：最左一直行往左、最右一直行往右、最下排往下（角落兩邊都可以）
+// 第 1 排的治療蛋可以往上拖到巢穴消除（滿血也可以；丟道具的建議裡當成丟道具，見 listActions 的 up）
+export const isEggLift = (code, i) => code === HEAL_EGG && i >= 0 && i < N;
+
 export function discardSides(i) {
   const c = i % N, r = Math.floor(i / N), s = [];
   if (c === 0) s.push('左');
@@ -388,7 +397,13 @@ export function listActions(b, ctx, P, withChests = false) {
         if (!l4) { l4 = [0, 0, 0, 0]; for (let k = 0; k < N * N; k++) if (isDeadSpirit(b[k])) l4[lineageOf(b[k])]++; }
         if (l4[lineageOf(v)] <= (Number(P['keepL4_' + lineageOf(v)]) || 0)) continue;
       }
-      acts.push({ type: 'discard', a: i });
+      acts.push(v === HEAL_EGG && i < N ? { type: 'discard', a: i, up: true } : { type: 'discard', a: i });
+    }
+    // 第 1 排的治療蛋：滿血也可以拖上去巢穴消除（扣 1 步、那格補 1 個新道具，跟丟道具一樣算；缺血的話順便補 1 滴）。
+    // up：往上消除（A1、F1 在上面的最左、最右一直行裡已經有了，也是往上）
+    // P.eggLift = false：不考慮（模擬比較用）
+    if (P.eggLift !== false && (P.discardAny || !isGoalPiece(HEAL_EGG, gl))) {
+      for (let c = 1; c < N - 1; c++) if (b[c] === HEAL_EGG) acts.push({ type: 'discard', a: c, up: true });
     }
   }
   return acts;
@@ -454,6 +469,8 @@ export function applyAction(b, act, ctx, P, stable = false) {
   } else if (act.type === 'discard') {
     // 丟掉的道具本身的價值（之後可能合成）；Lv4 不能再合成，不扣
     if (!isDeadSpirit(b[act.a])) gain -= discardPenalty(P) ?? DISCARD_MODES.safe;
+    // 第 1 排的治療蛋是往上拖到巢穴消除：缺血的話也補 1 滴
+    if (isEggLift(b[act.a], act.a)) nctx.hp = Math.min(ctx.maxHp, ctx.hp + 1);
     nb[act.a] = EMPTY;
   }
   if (act.type !== 'swap') gravity(nb);
@@ -582,9 +599,13 @@ function bestValue(b, ctx, d, P, lv, st) {
       if (v > best.v) best = { v, s: r.steps, plan: [{ a, r }] };
     }
   } else {
+    // 排前幾名用的分數：這一步騰出的格子（新道具）走到最後（d 步後）才算進路線的分數，照那時的折扣算，不是下一步就算
+    // （P.beamKey = 'next' 是以前的算法：丟道具會排在鋪路的交換前面，見 DEFAULT_PARAMS.beamKey）
+    const late = P.beamKey === 'leaf' && P.wFresh ? P.wFresh * (P.discount - Math.pow(P.discount, d)) : 0;
     const kids = acts.map((a) => {
       const r = applyAction(b, a, ctx, P, true);
-      return { a, r, key: r.gain + P.discount * potential(r.board, r.ctx, P) };
+      const fr = late ? Math.max(0, countCode(r.board, UNKNOWN) - (r.ctx.fresh0 || 0)) : 0;
+      return { a, r, key: r.gain + P.discount * potential(r.board, r.ctx, P) - late * fr };
     });
     kids.sort((x, y) => y.key - x.key);
     const top = kids.slice(0, beamAt(lv, P));
@@ -696,6 +717,37 @@ const byRank = (x, y) => (y.rank - x.rank) || (x.ord - y.ord);
 // 照一開始的路線（lock）的下一步排名加這麼多：一定排第一
 const LOCK_BONUS = 1e6;
 
+// 路線的第一步是沒合成的交換，之後第一次掉新道具的是丟道具（中間都是沒合成的交換）：回傳那個丟道具在 plan 裡的位置，不是的話 −1
+function delayedDiscard(k) {
+  if (k.a.type !== 'swap' || k.r.merges.length) return -1;
+  for (let j = 0; j < k.plan.length; j++) {
+    const p = k.plan[j];
+    if (p.a.type === 'swap' && !p.r.merges.length) continue;
+    return p.a.type === 'discard' ? j : -1;
+  }
+  return -1;
+}
+
+// 丟道具扣的分越後面打越多折，所以「先白換幾步、最後才丟」常常排在「直接丟」前面（例如盤面上沒什麼好合成、
+// 只有往上消除治療蛋有用時，建議先換兩下沒用的）。照路線走的話前面那幾步就白走了。
+// 直接丟的分數只差在扣分少打的那些折以內（白換的那幾步其實沒用）：改成先丟，排在那條路線前面一點
+function promoteDiscards(roots, D, P, rankOf) {
+  for (const k of roots) k.promo = 0;
+  for (const k of roots) {
+    if (k.depth !== D || k.lock || k.follow) continue;
+    const j = delayedDiscard(k);
+    if (j < 0) continue;
+    const act = k.plan[j].a, before = j === 0 ? k.r.board : k.plan[j - 1].r.board;
+    const d = roots.find((x) => x !== k && x.depth === D && actionKey(x.a) === actionKey(act));
+    if (!d || d.a.type !== 'discard') continue;
+    const cost = isDeadSpirit(before[act.a]) ? 0 : (discardPenalty(P) ?? DISCARD_MODES.safe);
+    const t = j + 2; // 那個丟道具是路線的第幾步
+    const slack = cost * (1 - Math.pow(P.discount, t - 1)) + 1e-9;
+    const gap = rankOf(k) - rankOf(d);
+    if (gap <= slack) d.promo = Math.max(d.promo || 0, Math.max(0, gap) + 1e-6);
+  }
+}
+
 // 主入口：回傳所有第一步行動依總分排序的結果。
 // info（選填）會寫入 {depth: 實際看了幾步, ms}；onIter(results, depth) 每算完一層呼叫一次。
 export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
@@ -749,7 +801,8 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     break;
   }
   const keep = Number(P.followBonus) || 0;
-  const rank = (k) => k.score - (k.undo ? pen : 0) + (k.lock ? LOCK_BONUS : k.follow ? keep : 0);
+  const baseRank = (k) => k.score - (k.undo ? pen : 0) + (k.lock ? LOCK_BONUS : k.follow ? keep : 0);
+  const rank = (k) => baseRank(k) + (k.promo || 0);
   const byRoot = (x, y) => (rank(y) - rank(x)) || (x.ord - y.ord);
   // P.part = {i, n}：分給 n 個背景執行緒同時算時，這個執行緒負責第一步排名的第 i、i+n、i+2n… 個
   // （好的第一步平均分到每個執行緒），每個執行緒深入算的名額也分成 n 份
@@ -795,7 +848,11 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
     // 跟直接做的路線一樣好；直接做的那個第一步要看得到（才會因為早合成、少打折而勝出）
     const inPlans = new Set();
     // （不是這個執行緒負責的也算：合併時同一個走法取看得最深的）
-    if (D >= 3) for (const k of mine.slice(0, 5)) if (k.plan.length) inPlans.add(actionKey(k.plan[0].a));
+    if (D >= 3) for (const k of mine.slice(0, 5)) {
+      if (k.plan.length) inPlans.add(actionKey(k.plan[0].a));
+      const j = delayedDiscard(k);
+      if (j > 0) inPlans.add(actionKey(k.plan[j].a)); // 白換之後才丟的那個丟道具（直接丟一樣好的話改成先丟，見 promoteDiscards）
+    }
     const top = new Set(mine.slice(0, nb));
     const deep = D >= 3 ? roots.filter((k) => top.has(k) || (k.mine && (k.free || k.follow || k.lock)) || inPlans.has(actionKey(k.a))) : mine;
     const next = [];
@@ -817,6 +874,7 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       if (Math.abs(score - k.score) > 1e-9 || plan.length !== k.plan.length) changed = true;
       k.score = score; k.plan = plan; k.depth = D; k.steps = steps;
     }
+    if (P.discardFirst !== false) promoteDiscards(roots, D, P, baseRank);
     reached = D;
     lastTook = now() - t;
     if (onIter) onIter(pack(), D);

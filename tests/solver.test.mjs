@@ -2,12 +2,12 @@
 import assert from 'node:assert/strict';
 import { solve, resolve, applyAction, chestValue, chainBonus, chainCount, careActions, sameBoard, potential, actionKey, listActions, discardSides, routeOf, keepRoute, followOrder, goalLineage, goalLevelValue, DISCARD_MODES, DEFAULT_PARAMS } from '../js/solver.js';
 import { detectMove, ruleFromObservation, predictExtra, STEP_KEYS } from '../js/learn.js';
-import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, cellName } from '../js/types.js';
+import { code, FIRE, WATER, GRASS, PINK, GOLD, UNKNOWN, OTHER, cellName } from '../js/types.js';
 
 const T = {
   橘蛋: code(FIRE, 0), 火團: code(FIRE, 1), 小火龍: code(FIRE, 2), 飛火龍: code(FIRE, 3),
   水滴: code(WATER, 0), 水殼: code(WATER, 1), 水龜: code(WATER, 2), 大水龜: code(WATER, 3),
-  綠蛋: code(GRASS, 0), 葉芽: code(GRASS, 1), 葉苞: code(GRASS, 2),
+  綠蛋: code(GRASS, 0), 葉芽: code(GRASS, 1), 葉苞: code(GRASS, 2), 草3: code(GRASS, 3), 其他: OTHER,
   治療蛋: code(PINK, 0), 粉靈: code(PINK, 1), 雪靈狐: code(PINK, 2), 心3: code(PINK, 3),
   金元寶: code(GOLD, 0), 寶箱: code(GOLD, 1), 寶箱2: code(GOLD, 2), 寶箱3: code(GOLD, 3), 寶箱4: code(GOLD, 4),
 };
@@ -532,7 +532,9 @@ test('照著上一個建議走了（盤面一樣）：原路線的下一步差�
 
 // ---------- 照一開始的路線走到合成（lock） ----------
 // 錄影 8.0 秒的盤面：一開始的路線是 E4↔F4 → B3↔B4（合成）。走了 E4↔F4 之後重新算（多看到 1 步），
-// 會覺得 C2↔C3 開頭的路線比較好；使用者要照一開始的路線走到合成
+// 會覺得 C2↔C3 開頭的路線比較好；使用者要照一開始的路線走到合成。
+// （這個情況是用以前的排名方法（beamKey 'next'）找到的；照路線走的規則跟怎麼排名無關，這裡固定用它）
+const PR = { depth: 6, timeMs: 1e9, beamKey: 'next' };
 const boardRoute = parse([
   '橘蛋 治療蛋 綠蛋 綠蛋 治療蛋 綠蛋',
   '橘蛋 治療蛋 治療蛋 金元寶 水滴 綠蛋',
@@ -597,7 +599,7 @@ test('keepRoute：記住看過的路線；照著走時不用重新算的路線�
 });
 
 test('照一開始的路線：盤面跟預計的一樣就一定走原路線的下一步，就算重新算覺得別的路線比較好（設定關掉才換）', () => {
-  const P = { depth: 6, timeMs: 1e9 };
+  const P = PR;
   const r = solve(boardRoute, ctxRoute, P)[0];
   assert.equal(fmt(r.action), 'E4↔F4');
   assert.equal(fmt(r.plan[0].action), 'B3↔B4');
@@ -629,7 +631,7 @@ test('照一開始的路線：盤面跟預計的一樣就一定走原路線的�
 });
 
 test('照一開始的路線：之後的步驟也照原路線算（then），不是重新找的', () => {
-  const P = { depth: 6, timeMs: 1e9 };
+  const P = PR;
   const at0 = (then) => solve(boardRoute, { ...ctxRoute, follow: [{
     id: 9, board: Array.from(boardRoute).join(','), next: actionKey(swapOf('E4', 'F4')), then, lock: { pos: 1, len: 2 },
   }] }, P)[0];
@@ -816,6 +818,59 @@ test('認上一步：A1、F1 丟掉只有那 1 格會變，建議的是這一步
   assert.equal(fmt(d.steps[0].action), 'discard F1');
 });
 
+test('第 1 排的治療蛋：滿血也可以往上消除（當成丟道具；扣 1 步、那格補 1 個新道具；缺血的話順便補 1 滴）', () => {
+  // boardDiag 的 A1 是治療蛋；C1 放治療蛋、D1 放粉靈（粉靈不能往上消除）
+  const b = Int8Array.from(boardDiag); b[at('C1')] = T.治療蛋; b[at('D1')] = T.粉靈;
+  const ups = listActions(b, hp5, DEFAULT_PARAMS).filter((a) => a.type === 'discard' && a.up).map((a) => cellName(a.a)).sort();
+  assert.deepEqual(ups, ['A1', 'C1']);
+  assert.ok(discards(b).includes('C1') && !discards(b).includes('D1'), '粉靈不能往上消除');
+  assert.ok(!discards(b, { ...DEFAULT_PARAMS, goal: PINK }).includes('C1'), '想做心 Lv4：治療蛋不消除');
+  assert.ok(discards(b, { ...DEFAULT_PARAMS, goal: FIRE }).includes('C1'), '想做別系照常');
+  assert.ok(!discards(b, { ...DEFAULT_PARAMS, discardMode: 'off' }).includes('C1'), '不丟：不建議');
+  // 消除 C1：上面沒有東西，只有 C1 補新道具、其他格不動；扣 1 步、騰出 1 格、扣丟道具的分；滿血不變
+  const ctx = { hp: 5, maxHp: 5, stepsLeft: 5 };
+  const r = applyAction(b, { type: 'discard', a: at('C1'), up: true }, ctx, DEFAULT_PARAMS);
+  assert.equal(r.board[at('C1')], UNKNOWN);
+  for (let i = 0; i < 36; i++) if (i !== at('C1')) assert.equal(r.board[i], b[i], cellName(i));
+  assert.equal(r.ctx.stepsLeft, 4);
+  assert.equal(r.freed, 1);
+  assert.equal(r.ctx.hp, 5);
+  assert.ok(Math.abs(r.gain + DISCARD_MODES.mid) < 1e-9);
+  // 缺血：順便補 1 滴
+  assert.equal(applyAction(b, { type: 'discard', a: at('C1'), up: true }, { hp: 3, maxHp: 5, stepsLeft: 5 }, DEFAULT_PARAMS).ctx.hp, 4);
+  // 自己往上消除了（滿血）：只有 1 格變，建議的是這一步就認成消除，不是的話認成補血（一樣扣 1 步）
+  const next = Int8Array.from(b); next[at('C1')] = T.水滴;
+  const d = detectMove(b, next, hp5, DEFAULT_PARAMS, [actionKey({ type: 'discard', a: at('C1'), up: true })]);
+  assert.equal(d.kind, 'move');
+  assert.equal(fmt(d.steps[0].action), 'discard C1');
+  assert.equal(d.steps[0].action.up, true);
+  assert.equal(d.cost, 1);
+  const h = detectMove(b, next, hp5, DEFAULT_PARAMS);
+  assert.equal(h.kind, 'move');
+  assert.equal(fmt(h.steps[0].action), 'heal C1');
+  assert.equal(h.cost, 1);
+});
+
+test('白換之後才丟的路線：直接丟一樣好時改成先丟（以前會建議先換兩下沒用的，最後才往上消除）', () => {
+  // 四周都是「其他」（不能丟），中間每種最多 2 隻（永遠合不起來），只有 C1 是治療蛋：只剩往上消除 C1 有用
+  const b = parse([
+    '其他 橘蛋 治療蛋 水滴 綠蛋 其他',
+    '其他 火團 水殼 葉芽 粉靈 其他',
+    '其他 小火龍 水龜 葉苞 雪靈狐 其他',
+    '其他 飛火龍 大水龜 草3 心3 其他',
+    '其他 金元寶 橘蛋 水滴 綠蛋 其他',
+    '其他 其他 其他 其他 其他 其他',
+  ]);
+  for (const depth of [3, 6]) {
+    const res = solve(b, { hp: 5, maxHp: 5, guardL: true, guardR: true, stepsLeft: 5 }, { depth, timeMs: Infinity });
+    assert.equal(fmt(res[0].action), 'discard C1', `往後看 ${depth} 步：${res.slice(0, 3).map((r) => fmt(r.action)).join('、')}`);
+    assert.equal(res[0].action.up, true);
+    // 白換的路線本來分數比較高（丟道具的扣分越後面打越多折），只差在那些折以內
+    const swap = res.find((r) => r.action.type === 'swap');
+    assert.ok(swap.score > res[0].score && swap.score - res[0].score <= DISCARD_MODES.mid);
+  }
+});
+
 test('額外步數預設照使用者確認的：Lv0 1、Lv1 3、Lv2 9、Lv3 27', () => {
   assert.deepEqual(['ex0', 'ex1', 'ex2', 'ex3'].map((k) => DEFAULT_PARAMS[k]), [1, 3, 9, 27]);
   assert.equal(predictExtra(feat({ ex0: 2 }), DEFAULT_PARAMS), 2);
@@ -922,6 +977,20 @@ test('想做心 Lv4：先合成心系（雪靈狐 → 心 Lv3）；沒有想做�
     want += f * x.steps; f *= DEFAULT_PARAMS.discount; b = x.board; ctx = x.ctx;
   }
   assert.ok(Math.abs(r.steps - want) < 1e-9, `${r.steps} vs ${want}`);
+});
+
+test('往後每一層排前幾名：騰出的格子照走到最後的折扣算，丟道具不會把鋪路的交換擠掉（找到的路線分數比較高）', () => {
+  // 以前的排名（beamKey 'next'）：丟道具馬上騰出 1 格，比白換一步高 0.15 分，每層前幾名幾乎都是丟道具
+  const at6 = (b, beamKey) => solve(b, hp5, { depth: 6, timeMs: 1e9, beamKey })[0];
+  const rows = [board07, board653, boardSpace, boardRoute].map((b) => [at6(b, 'leaf'), at6(b, 'next')]);
+  console.log('   往後看 6 步，最好路線的分數（現在｜以前）：' + rows.map(([a, b]) => `${a.score.toFixed(2)}｜${b.score.toFixed(2)}`).join('、'));
+  // 錄影的 25 個盤面裡 18 個比較高、4 個比較低；這 4 個盤面 3 個比較高（boardSpace 2.6 → 6.0），boardRoute 低 0.5
+  assert.ok(rows.filter(([a, b]) => a.score > b.score + 0.1).length >= 3, '大部分找到比較好的路線');
+  assert.ok(rows.reduce((t, [a, b]) => t + a.score - b.score, 0) > 1, '加起來比較高');
+  const plan = (r) => [r, ...r.plan].map((x) => x.action.type);
+  const discardsIn = (r) => plan(r).filter((t) => t === 'discard').length;
+  console.log('   路線裡丟道具的次數（現在｜以前）：' + rows.map(([a, b]) => `${discardsIn(a)}｜${discardsIn(b)}`).join('、'));
+  assert.equal(DEFAULT_PARAMS.beamKey, 'leaf');
 });
 
 console.log(`\n${pass} 項通過`);
