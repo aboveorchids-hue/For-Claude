@@ -611,6 +611,14 @@ test('照一開始的路線：盤面跟預計的一樣就一定走原路線的�
   assert.equal(fmt(locked[0].action), 'B3↔B4');
   assert.deepEqual(locked[0].lock, { id: 1, pos: 1, len: 1 });
   assert.ok(locked.slice(1).every((x) => !x.lock));
+  // 不重算（lockOnly）：馬上給路線的下一步，只有這一個結果，預計的合成一樣
+  const qi = {};
+  const quick = solve(c.board, ctx1, { ...P, lockOnly: true }, qi);
+  assert.equal(quick.length, 1);
+  assert.equal(fmt(quick[0].action), 'B3↔B4');
+  assert.deepEqual(quick[0].lock, locked[0].lock);
+  assert.equal(quick[0].merges.length, locked[0].merges.length);
+  assert.ok(qi.locked && qi.ms < 200, `不重算很快（${qi.ms} ms）`);
   const soft = solve(c.board, ctx1, { ...P, lockRoute: false });
   assert.notEqual(fmt(soft[0].action), 'B3↔B4', '不鎖的話會換路線');
   assert.equal(soft[0].lock, null);
@@ -623,6 +631,7 @@ test('照一開始的路線：盤面跟預計的一樣就一定走原路線的�
   // 盤面不一樣（沒照著走）：不鎖
   const other = Int8Array.from(c.board); [other[at('A1')], other[at('B1')]] = [other[at('B1')], other[at('A1')]];
   assert.ok(solve(other, ctx1, P).every((x) => !x.lock && !x.follow));
+  assert.deepEqual(solve(other, ctx1, { ...P, lockOnly: true }), [], '沒照著走：不走快速的，照平常算');
   // 走到合成那一步之後會掉新道具：重新算（不鎖）
   const kept = keepRoute(follow, locked[0], 2);
   const m = applyAction(c.board, locked[0].action, c.ctx, P);

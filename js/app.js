@@ -54,7 +54,7 @@ const SETTING_DEFS = [
   { key: 'workers', label: '同時用幾個核心算', min: 1, max: 8, step: 1, desc: 'iPad Pro M2 有 8 個核心；開越多算越快，但比較耗電、比較熱，遊戲也可能稍微卡一下。1 = 只用一個' },
   { key: 'scanMs', label: '掃描間隔（毫秒）', min: 200, max: 5000, step: 100 },
   { key: 'beep', label: '算完發出提示音', type: 'bool', desc: '每次算出建議時「叮」一聲。iPad 開著靜音時聽不到' },
-  { key: 'lockRoute', label: '一定照一開始的路線走到合成', type: 'bool', desc: '照著建議走、盤面跟預計的一樣時，一直照一開始的路線走到合成（或丟道具、點寶箱）那一步，掉了新道具才重新算。關掉時，別的路線明顯比較好就會換。模擬（往後看 6 步、丟道具中間、玩 10 天）：開著每天平均走 14.0 步、關掉 16.3 步——照著走一步後重新算，多看到一步、搜得更廣，常常找到更好的路線，鎖住就錯過了' },
+  { key: 'lockRoute', label: '一定照一開始的路線走到合成', type: 'bool', desc: '照著建議走、盤面跟預計的一樣時，一直照一開始的路線走到合成（或丟道具、點寶箱）那一步，中間不重算（馬上顯示下一步，不列其他選擇），掉了新道具才重新算。關掉時每一步都重新算，，別的路線明顯比較好就會換。模擬（往後看 6 步、丟道具中間、玩 10 天）：開著每天平均走 14.0 步、關掉 16.3 步——照著走一步後重新算，多看到一步、搜得更廣，常常找到更好的路線，鎖住就錯過了' },
   { section: '剩餘步數' },
   { key: 'trackSteps', label: '自動追蹤剩餘步數', type: 'bool', desc: '關掉時不讀畫面上的步數、不自動扣步數，建議也不管剩幾步（建議卡片最上面也可以切換）' },
   { key: 'readSteps', label: '讀遊戲畫面左上角的步數', type: 'bool', desc: '步數框的位置在「校正棋盤」調整' },
@@ -579,6 +579,21 @@ function runSolve() {
   if (!S.cur || !S.cur.codes) return;
   const base = { board: Array.from(S.cur.codes), ctx: { ...gameCtx(), recent: [...S.recent], follow: followOrder(S.follow, S.routeId) }, params: { ...S.settings, depth: searchDepth(), timeMs: Infinity } }; // 不限時間：一定算到設定的步數（想做 Lv4 時見 searchDepth）
   S.results = []; S.altIndex = 0; S.solveInfo = null;
+  // 照一開始的路線走、盤面跟預計的一樣：不重算，馬上給路線的下一步（不列其他選擇），到合成、掉新道具才重算
+  if (S.settings.lockRoute !== false && base.ctx.follow.some((e) => e.lock)) {
+    const info = {};
+    const quick = solve(base.board, base.ctx, { ...base.params, lockOnly: true }, info);
+    if (quick.length) {
+      if (S.solving) stopWorkers();
+      S.results = quick;
+      S.solveInfo = { ...info, final: true, threads: 1 };
+      S.solving = 0;
+      rememberFollow(S.results[0]);
+      renderAll();
+      beep();
+      return;
+    }
+  }
   if (workerOk) {
     // 上一個還沒算完的盤面已經過時：直接停掉重開
     const n = workerCount();
@@ -1363,7 +1378,9 @@ function renderAdvice() {
   // 設定的「最多往後看幾步」比預設少、而且就是停在那裡：寫出來（看得淺比較容易來回換）
   const maxD = searchDepth();
   const capped = si && si.final && si.depth >= maxD && maxD < DEFAULT_PARAMS.depth;
-  meta.textContent = si && si.final
+  meta.textContent = si && si.final && si.locked
+    ? `照一開始的路線走，不重算（合成或掉新道具後才重算）・丟道具：${discardModeLabel()}・v${VERSION}`
+    : si && si.final
     ? `往後看了 ${si.depth} 步` + (capped ? `（設定的上限，預設是 ${DEFAULT_PARAMS.depth} 步）` : '')
       + `・${(si.ms / 1000).toFixed(1)} 秒` + (si.threads > 1 ? `（${si.threads} 核心）` : '') + `・丟道具：${discardModeLabel()}・v${VERSION}`
     : '';

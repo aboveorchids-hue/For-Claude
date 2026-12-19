@@ -833,6 +833,21 @@ export function solve(board, ctxIn, paramsIn = {}, info = {}, onIter = null) {
       ord: k.ord,
     }))
     .sort(byRank);
+  // P.lockOnly：照一開始的路線走、盤面跟預計的一樣時不重算，只把路線剩下的步驟（到掉新道具為止）走完，
+  // 回傳只有這一個結果（沒有其他選擇）；沒有照路線走的話回傳 []（app 再照平常算）。
+  // 步數快用完、盤面上有寶箱時不走這條（平常的計算會提醒在最後一步之前點開）
+  if (P.lockOnly) {
+    const k = roots.find((x) => x.lock);
+    const cost = k ? [k.a, ...k.forced].filter((a) => actionCost(a) > 0).length : 0;
+    const chestRisk = ctx.stepsLeft != null && ctx.stepsLeft <= cost + 1 && b.some((v) => isChest(v));
+    if (!k || chestRisk) { info.depth = 0; info.ms = now() - t0; return []; }
+    const sub = forcedValue(k.r.board, k.r.ctx, k.forced, k.free ? cost : cost - 1, P, 1, st);
+    const f = k.free ? 1 : P.discount;
+    k.score = k.r.gain + f * sub.v; k.plan = sub.plan; k.steps = k.r.steps + f * sub.s; k.depth = cost;
+    for (const x of roots) x.mine = x === k;
+    info.depth = cost; info.ms = now() - t0; info.locked = true;
+    return pack().filter((x) => x.lock);
+  }
   for (let D = 2; D <= maxD; D++) {
     const t = now();
     if (D >= 3) {
